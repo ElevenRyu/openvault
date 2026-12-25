@@ -1348,12 +1348,10 @@ fn listen_for_phone(a: &Arc<Agent>) {
 /// Run the owner's notification command. It learns nothing about the request.
 fn notify(a: &Agent, rec: &phone::Record, seen: &mut std::collections::HashSet<String>) {
     let Some(cmd) = &rec.notify else { return };
-    let fresh = a
-        .state()
-        .pending
-        .iter()
-        .filter(|p| p.outcome.is_none())
-        .fold(false, |f, p| seen.insert(p.id.clone()) || f);
+    let mut fresh = false;
+    for p in a.state().pending.iter().filter(|p| p.outcome.is_none()) {
+        fresh |= seen.insert(p.id.clone());
+    }
     if !fresh {
         return;
     }

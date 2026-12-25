@@ -13,6 +13,11 @@ ignore = [
     # there is nothing to measure repeatedly; approval signatures are only verified.
     # Remove once age and hpke move to crypto-bigint >= 0.7.9.
     { id = "RUSTSEC-2026-0387", reason = "only single-use ephemeral P-256 scalars in-process" },
+    # curve25519-dalek 4 AVX-512 bug: that backend needs a nightly compiler (we build
+    # on stable), and the advisory states that the x-only multiplication of
+    # x25519-dalek, our only user of the crate, is unaffected. age and hpke require
+    # ^4, so there is no fixed version to move to yet.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not built; X25519 unaffected" },
     # basic-toml is unmaintained: build-time only, inside age's i18n proc-macros.
     { id = "RUSTSEC-2026-0374", reason = "build-time proc-macro dependency of age" },
 ]
