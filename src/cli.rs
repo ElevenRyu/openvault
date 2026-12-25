@@ -14,6 +14,7 @@ use crate::discover;
 use crate::import::{self, Conflict, Format};
 use crate::mcp;
 use crate::names;
+use crate::phone;
 use crate::platform::{self, SecretBuf};
 use crate::policy;
 use crate::run::{self, Request};
@@ -164,19 +165,56 @@ enum Cmd {
         #[arg(short, default_value_t = 20)]
         n: usize,
     },
-    /// Unlock values for a while (one Touch ID), so `run` and MCP don't ask every time.
+    /// Approve secrets ahead of time with one Touch ID, so `run` and MCP don't ask for them.
     Unlock {
-        /// Session length, e.g. 90s, 15m, 1h (default: session_ttl in vault.json, else 15m).
+        /// Secrets to approve for the current project. Without names: every secret not
+        /// tagged `confirm`, in every project.
+        names: Vec<String>,
+        /// How long, e.g. 90s, 15m, 1h (default: session_ttl in vault.json, else 15m).
         #[arg(long = "for")]
         ttl: Option<String>,
     },
-    /// End the unlock session now.
+    /// End every grant now (and cancel requests waiting for approval).
     Lock,
+    /// List what is currently approved, where, and for how long.
+    Grants,
+    /// Approve from your iPhone with Face ID: pair, list, sync, remove.
+    Phone {
+        #[command(subcommand)]
+        cmd: PhoneCmd,
+    },
     /// Serve the agent tools (search, list_env, run) over MCP stdio.
     Mcp,
     /// Internal: the session agent process.
     #[command(name = "__agent", hide = true)]
     Agent,
+    /// Internal: Touch ID for a request that is also waiting on the phone.
+    #[command(name = "__approve", hide = true)]
+    Approve,
+}
+
+#[derive(Subcommand)]
+enum PhoneCmd {
+    /// Pair an iPhone: shows a QR code for the OpenVault app, then asks for Touch ID.
+    Enroll {
+        /// Address to listen on (default: this Mac's Tailscale address, port 47600).
+        #[arg(long)]
+        addr: Option<std::net::SocketAddr>,
+        /// Shell command to run when an approval is waiting (gets no details).
+        #[arg(long)]
+        notify: Option<String>,
+        /// Also print the pairing data as text, to paste into the app.
+        #[arg(long)]
+        text: bool,
+    },
+    /// Show the paired phone and which secrets it can approve.
+    Status,
+    /// Let the phone approve secrets added or changed since the last Touch ID.
+    Sync,
+    /// Set (or, without a command, clear) the notification command.
+    Notify { command: Option<String> },
+    /// Unpair the phone and end every grant.
+    Remove,
 }
 
 pub fn main() -> i32 {
@@ -246,7 +284,7 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             shred,
         ),
         Cmd::Audit { action, n } => cmd_audit(action.as_deref(), n),
-        Cmd::Unlock { ttl } => cmd_unlock(ttl),
+        Cmd::Unlock { names, ttl } => cmd_unlock(&names, ttl),
         Cmd::Lock => {
             let v = Vault::open()?;
             if session::lock(&v)? {
@@ -254,6 +292,12 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             } else {
                 eprintln!("openvault: no active session");
             }
+            Ok(0)
+        }
+        Cmd::Grants => cmd_grants(),
+        Cmd::Phone { cmd } => cmd_phone(cmd),
+        Cmd::Approve => {
+            session::approve_pending()?;
             Ok(0)
         }
         Cmd::Agent => {
@@ -752,30 +796,218 @@ fn cmd_audit(action: Option<&str>, n: usize) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_unlock(ttl: Option<String>) -> Result<i32> {
+fn cmd_unlock(list: &[String], ttl: Option<String>) -> Result<i32> {
     let v = Vault::open()?;
     let ttl = match ttl {
         Some(t) => session::parse_duration(&t)?,
         None => session::configured_ttl(&v)?,
     };
     if ttl.is_zero() {
-        bail!("session TTL is 0 (sessions disabled); pass --for 15m");
+        bail!("session TTL is 0 (grants disabled); pass --for 15m");
     }
-    // Always a fresh human unlock: never extend a session from a session.
-    session::lock(&v)?;
+    let mk = unlock::meta_keys(&v)?;
+    let cwd = cwd()?;
+    let (names, scope): (Vec<String>, Option<&Path>) = if list.is_empty() {
+        let all = v.all_meta(&mk)?;
+        let open = all.into_iter().filter(|m| !m.needs_confirm(&[]));
+        (open.map(|m| m.name).collect(), None)
+    } else {
+        let mut out = vec![];
+        for n in list {
+            let n = names::strip_ref(n);
+            names::validate(n)?;
+            if v.read_meta(&mk, n)?.is_none() {
+                bail!("no secret named {n}");
+            }
+            out.push(n.to_string());
+        }
+        (out, Some(&cwd))
+    };
+    // Always a fresh human unlock: never extend a grant from a grant.
     let vk = unlock::value_key(&v, false)?;
-    session::start(&v, &vk.identity, ttl)?;
+    session::sync_phone(&v, &mk, &vk.identity);
+    if names.is_empty() {
+        bail!("there are no secrets to unlock (those tagged `confirm` are always approved one use at a time)");
+    }
+    session::grant(&v, &mk, &vk.identity, &names, scope, ttl)?;
     audit::record(
         &v.home,
         "unlock",
-        &[],
+        &names,
         true,
         Some(format!("session {}", session::human(ttl))),
         "cli",
     )?;
     eprintln!(
-        "openvault: unlocked for {} — `openvault lock` ends it early; secrets tagged `confirm` still need Touch ID",
+        "openvault: {} unlocked for {} — `openvault lock` ends it early; secrets tagged `confirm` still need a fresh approval",
+        if list.is_empty() {
+            format!("all {} secrets", names.len())
+        } else {
+            names.join(", ")
+        },
         session::human(ttl)
     );
     Ok(0)
+}
+
+fn cmd_grants() -> Result<i32> {
+    let v = Vault::open()?;
+    let grants = match session::Client::connect(&v) {
+        Some(c) => c.grants()?,
+        None => vec![],
+    };
+    if grants.is_empty() {
+        eprintln!("openvault: nothing is approved right now");
+        return Ok(0);
+    }
+    let rows: Vec<Vec<String>> = grants
+        .iter()
+        .map(|g| {
+            vec![
+                g["name"].as_str().unwrap_or_default().into(),
+                match g["project"].as_str() {
+                    Some("*") => "(any)".into(),
+                    Some(p) => p.into(),
+                    None => "(no project)".into(),
+                },
+                g["via"].as_str().unwrap_or_default().into(),
+                format!("{}s", g["expires_in"].as_u64().unwrap_or(0)),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        util::table(&["NAME", "PROJECT", "APPROVED ON", "LEFT"], &rows)
+    );
+    Ok(0)
+}
+
+fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
+    let v = Vault::open()?;
+    let paired = || phone::load(&v)?.context("no phone is paired; run `openvault phone enroll`");
+    match cmd {
+        PhoneCmd::Enroll { addr, notify, text } => phone_enroll(&v, addr, notify, text)?,
+        PhoneCmd::Status => {
+            let r = paired()?;
+            let mk = unlock::meta_keys(&v)?;
+            let all = v.all_meta(&mk)?;
+            let stale: Vec<&str> = all
+                .iter()
+                .filter(|m| phone::current_wrap(&v, &mk, m).is_none())
+                .map(|m| m.name.as_str())
+                .collect();
+            println!("paired with {} since {} ({})", r.device, r.enrolled, r.addr);
+            println!(
+                "can approve {} of {} secrets",
+                all.len() - stale.len(),
+                all.len()
+            );
+            if !stale.is_empty() {
+                println!(
+                    "not yet: {} (run `openvault phone sync` at the Mac)",
+                    stale.join(", ")
+                );
+            }
+        }
+        PhoneCmd::Sync => {
+            paired()?;
+            let mk = unlock::meta_keys(&v)?;
+            let vk = unlock::value_key(&v, false)?;
+            let n = phone::sync(&v, &mk, &vk.identity)?;
+            eprintln!("openvault: {n} secret(s) updated for the phone");
+        }
+        PhoneCmd::Notify { command } => {
+            let mut r = paired()?;
+            r.notify = command;
+            phone::save(&v, &r)?;
+        }
+        PhoneCmd::Remove => {
+            session::lock(&v)?;
+            if phone::remove(&v)? {
+                audit::record(&v.home, "phone-remove", &[], true, None, "cli")?;
+                eprintln!("openvault: phone unpaired");
+            } else {
+                eprintln!("openvault: no phone is paired");
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn phone_enroll(
+    v: &Vault,
+    addr: Option<std::net::SocketAddr>,
+    notify: Option<String>,
+    text: bool,
+) -> Result<()> {
+    if phone::load(v)?.is_some() {
+        bail!("a phone is already paired; run `openvault phone remove` first");
+    }
+    let addr = match addr {
+        Some(a) => a,
+        None => (phone::tailscale_ip()?, phone::DEFAULT_PORT).into(),
+    };
+    phone::check_addr(&addr)?;
+    let mk = unlock::meta_keys(v)?;
+    let listener =
+        std::net::TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
+    let pair_key = util::random_hex(32);
+    let link = phone::pairing_link(&v.cfg.id, &addr, &pair_key);
+    eprintln!("{}", phone::render_qr(&link)?);
+    if text {
+        eprintln!("{link}");
+    }
+    eprintln!("openvault: scan this with the OpenVault app on your iPhone (Tailscale on). Waiting 5 minutes…");
+    let p = phone::wait_for_pairing(
+        &listener,
+        &pair_key,
+        &v.cfg.id,
+        std::time::Duration::from_secs(300),
+    )?;
+    drop(listener);
+    eprint!(
+        "\nopenvault: {} answered. Its code must be exactly:\n\n    {}\n\nDoes the phone show the same code? Type yes: ",
+        p.device,
+        phone::pairing_code(&pair_key, &p)
+    );
+    let mut s = String::new();
+    io::stdin().read_line(&mut s)?;
+    if s.trim() != "yes" {
+        let why = "pairing code not confirmed".to_string();
+        audit::record(&v.home, "phone-enroll", &[], false, Some(why), "cli")?;
+        bail!("not paired");
+    }
+    // Only the value key can make wraps, so this needs Touch ID.
+    let vk = unlock::value_key(v, false)?;
+    let r = phone::new_record(v, &vk.identity, &p, &pair_key, addr, notify);
+    keep_out_of_git(v)?;
+    phone::save(v, &r)?;
+    let n = phone::sync(v, &mk, &vk.identity)?;
+    audit::record(
+        &v.home,
+        "phone-enroll",
+        &[],
+        true,
+        Some(format!("{} ({n} secrets)", p.device)),
+        "cli",
+    )?;
+    eprintln!(
+        "openvault: paired with {}; it can approve {n} secret(s)",
+        p.device
+    );
+    Ok(())
+}
+
+/// Vaults made before phone approval existed do not ignore `phone/` yet.
+fn keep_out_of_git(v: &Vault) -> Result<()> {
+    let p = v.home.join(".gitignore");
+    let mut s = std::fs::read_to_string(&p).unwrap_or_default();
+    if !s.lines().any(|l| l == "phone/") {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str("phone/\n");
+        util::write_atomic(&p, s.as_bytes())?;
+    }
+    Ok(())
 }

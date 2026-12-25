@@ -9,6 +9,7 @@ pub mod discover;
 pub mod import;
 pub mod mcp;
 pub mod names;
+pub mod phone;
 pub mod platform;
 pub mod policy;
 pub mod redact;

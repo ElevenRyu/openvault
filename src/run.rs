@@ -188,18 +188,15 @@ pub fn prepare(v: &Vault, mk: &MetaKeys, req: &Request, via: &str) -> Result<Pre
             auth: Auth::Environment,
         });
     }
-    let vals = session::values(v, confirm).inspect_err(|e| {
+    let (plain, auth) = session::values(v, mk, &names, &req.cwd, confirm).inspect_err(|e| {
         let _ = audit::record(
             &v.home,
             "run",
             &names,
             false,
-            Some(format!("unlock: {e}")),
+            Some(format!("unlock: {e:#}")),
             via,
         );
-    })?;
-    let plain = vals.read_many(v, mk, &names).inspect_err(|e| {
-        let _ = audit::record(&v.home, "run", &names, false, Some(e.to_string()), via);
     })?;
     let mut values = Vec::new();
     for (i, val) in inj.iter().zip(plain) {
@@ -212,10 +209,7 @@ pub fn prepare(v: &Vault, mk: &MetaKeys, req: &Request, via: &str) -> Result<Pre
         values.push((i.var.clone(), i.name.clone(), val));
     }
     audit::record(&v.home, "run", &names, true, None, via)?;
-    Ok(Prepared {
-        values,
-        auth: vals.auth(),
-    })
+    Ok(Prepared { values, auth })
 }
 
 pub fn build_command(

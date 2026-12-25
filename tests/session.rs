@@ -158,7 +158,8 @@ fn confirm_tagged_secrets_need_fresh_auth_even_in_a_session() {
 
     // The agent enforces it too: a direct socket request is refused.
     let mut s = UnixStream::connect(e.socket()).unwrap();
-    writeln!(s, r#"{{"op":"decrypt","names":["prod/db"]}}"#).unwrap();
+    let msg = serde_json::json!({"op":"request","names":["prod/db"],"cwd":e.root});
+    writeln!(s, "{msg}").unwrap();
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line).unwrap();
     assert!(
@@ -226,4 +227,97 @@ fn mcp_run_uses_the_session_transparently() {
     child.wait().unwrap();
     assert!(line.contains("17 [REDACTED:github/token]"), "{line}");
     assert!(!line.contains("ghp_sessionFAKE01"));
+}
+
+/// Send one raw request to the agent's socket, bypassing the CLI.
+fn raw(e: &Env, msg: serde_json::Value) -> serde_json::Value {
+    let mut s = UnixStream::connect(e.socket()).unwrap();
+    writeln!(s, "{msg}").unwrap();
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn approving_one_item_does_not_open_the_others() {
+    let e = Env::new();
+    e.add("a/one", "value-0001", &[]);
+    e.add("a/two", "value-0002", &[]);
+    e.with_pass()
+        .args(["unlock", "a/one", "--for", "10m"])
+        .assert()
+        .success();
+    run_ok(&e, "a/one").success();
+    run_ok(&e, "a/two")
+        .failure()
+        .stderr(predicate::str::contains("fresh Touch ID"));
+    // Not through the socket either, alone or together with an approved item.
+    for names in [vec!["a/two"], vec!["a/one", "a/two"]] {
+        let r = raw(
+            &e,
+            serde_json::json!({"op":"request","names":names,"cwd":e.root}),
+        );
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["need"], serde_json::json!(["a/two"]));
+        assert!(r.get("values").is_none());
+    }
+    // Nor by claiming a grant with a made-up or a wrong file key.
+    let fake =
+        serde_json::json!({"op":"grant","keys":{"a/two":"00".repeat(16)},"cwd":e.root,"ttl":60});
+    assert_eq!(raw(&e, fake)["ok"], false);
+    run_ok(&e, "a/two").failure();
+    e.bare()
+        .arg("grants")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a/one").and(predicate::str::contains("a/two").not()));
+    e.bare().args(["audit", "verify"]).assert().success();
+}
+
+#[test]
+fn a_grant_is_bound_to_its_project_and_policy_is_enforced_by_the_agent() {
+    let e = Env::new();
+    e.add("a/one", "value-0001", &[]);
+    e.add("a/two", "value-0002", &["--tag", "prod"]);
+    let (p, q) = (e.root.join("p"), e.root.join("q"));
+    for d in [&p, &q] {
+        fs::create_dir(d).unwrap();
+        fs::write(
+            d.join(".openvault.toml"),
+            "allow = [\"a/*\"]\nconfirm_tags = [\"prod\"]\n",
+        )
+        .unwrap();
+    }
+    e.with_pass()
+        .current_dir(&p)
+        .args(["unlock", "a/one", "--for", "10m"])
+        .assert()
+        .success();
+    let ask = |name: &str, d: &PathBuf| {
+        raw(
+            &e,
+            serde_json::json!({"op":"request","names":[name],"cwd":d}),
+        )
+    };
+    assert_eq!(ask("a/one", &p)["ok"], true);
+    assert_eq!(ask("a/one", &q)["ok"], false);
+    assert_eq!(ask("a/one", &e.root)["ok"], false);
+    // A project's confirm_tags holds in the agent as well.
+    e.unlock("10m");
+    assert_eq!(ask("a/two", &e.root)["ok"], true);
+    assert_eq!(ask("a/two", &p)["ok"], false);
+    // And so does its allowlist.
+    fs::write(q.join(".openvault.toml"), "allow = [\"b/*\"]\n").unwrap();
+    let r = ask("a/one", &q);
+    assert!(r["error"].as_str().unwrap().contains("not allowed"), "{r}");
+}
+
+#[test]
+fn replacing_a_value_ends_its_grant() {
+    let e = Env::new();
+    e.add("a/b", "value-0001", &[]);
+    e.unlock("10m");
+    run_ok(&e, "a/b").success();
+    e.add("a/b", "value-0002-longer", &["--force"]);
+    run_ok(&e, "a/b").failure();
 }

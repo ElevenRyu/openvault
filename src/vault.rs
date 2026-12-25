@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use age::secrecy::ExposeSecret;
 use age::x25519;
+use age_core::format::{FileKey, Stanza};
 use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,36 @@ fn pad(buf: &mut Vec<u8>) {
     buf.resize(target, 0);
 }
 
+/// The per-file symmetric key of one age file. Holding it opens that one secret
+/// (at its current value) and nothing else, which is what makes grants per item.
+pub const FILE_KEY_LEN: usize = 16;
+
+/// Unwraps with the value key and remembers the file key it produced.
+struct CaptureFileKey<'a> {
+    inner: &'a x25519::Identity,
+    out: std::cell::RefCell<Option<SecretBuf>>,
+}
+
+impl age::Identity for CaptureFileKey<'_> {
+    fn unwrap_stanza(&self, s: &Stanza) -> Option<Result<FileKey, age::DecryptError>> {
+        let r = self.inner.unwrap_stanza(s);
+        if let Some(Ok(k)) = &r {
+            *self.out.borrow_mut() = Some(SecretBuf::new(k.expose_secret().to_vec()));
+        }
+        r
+    }
+}
+
+/// Opens an age file with an already known file key. age still verifies the
+/// header MAC and the payload under it, so a wrong key fails.
+struct KnownFileKey<'a>(&'a [u8; FILE_KEY_LEN]);
+
+impl age::Identity for KnownFileKey<'_> {
+    fn unwrap_stanza(&self, _: &Stanza) -> Option<Result<FileKey, age::DecryptError>> {
+        Some(Ok(FileKey::init_with_mut(|k| k.copy_from_slice(self.0))))
+    }
+}
+
 pub struct Vault {
     pub home: PathBuf,
     pub cfg: Config,
@@ -395,13 +426,46 @@ impl Vault {
         vk: &x25519::Identity,
         name: &str,
     ) -> Result<SecretBuf> {
+        self.read_value_as(mk, vk, name)
+    }
+
+    fn read_value_as(
+        &self,
+        mk: &MetaKeys,
+        id: &impl age::Identity,
+        name: &str,
+    ) -> Result<SecretBuf> {
         let path = self.value_path(&mk.file_id(name));
         let ct = fs::read(&path).with_context(|| format!("no secret named {name}"))?;
-        let mut pt = age::decrypt(vk, &ct).with_context(|| format!("cannot decrypt {name}"))?;
+        let mut pt = age::decrypt(id, &ct).with_context(|| format!("cannot decrypt {name}"))?;
         let res = parse_value(&pt, name);
         let out = res.map(|v| SecretBuf::new(v.to_vec()));
         pt.zeroize();
         out
+    }
+
+    /// The file key of one secret, checked to really open that secret.
+    pub fn file_key(&self, mk: &MetaKeys, vk: &x25519::Identity, name: &str) -> Result<SecretBuf> {
+        let cap = CaptureFileKey {
+            inner: vk,
+            out: Default::default(),
+        };
+        self.read_value_as(mk, &cap, name)?;
+        cap.out
+            .into_inner()
+            .with_context(|| format!("no file key for {name}"))
+    }
+
+    /// Decrypt one value with its file key. Fails for any other secret, and
+    /// after the secret's value was replaced.
+    pub fn read_value_with_file_key(
+        &self,
+        mk: &MetaKeys,
+        file_key: &[u8],
+        name: &str,
+    ) -> Result<SecretBuf> {
+        let k: &[u8; FILE_KEY_LEN] = file_key.try_into().context("bad file key length")?;
+        self.read_value_as(mk, &KnownFileKey(k), name)
     }
 
     pub fn remove(&self, mk: &MetaKeys, name: &str) -> Result<bool> {
