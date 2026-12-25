@@ -34,7 +34,7 @@ pub enum Auth {
     Interactive,
     /// Key material came from the environment (CI). Holder already has root access.
     Environment,
-    /// Served by a live session agent (unlocked earlier by a human, within its TTL).
+    /// Served by the session agent: a live grant, or an approval just given.
     Session,
 }
 

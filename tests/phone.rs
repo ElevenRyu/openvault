@@ -516,6 +516,33 @@ fn one_answer_settles_identical_requests_and_a_gone_requester_is_dropped() {
 }
 
 #[test]
+fn mcp_run_waits_for_the_phone() {
+    let e = Env::new(&[("github/token", "ghp_phoneFAKE001", &[])]);
+    let ph = e.enroll();
+    let mut m = e
+        .cmd(false)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{
+        "command":["sh","-c","echo ${#GITHUB_TOKEN} $GITHUB_TOKEN"],"env":["GITHUB_TOKEN"],"cwd":e.root}}});
+    let mut to = m.stdin.take().unwrap();
+    writeln!(to, "{req}").unwrap();
+    assert_eq!(ph.approve(600)["ok"], true);
+    writeln!(to, "{req}").unwrap(); // now from the grant
+    drop(to);
+    let (ok, out, _) = finish(m);
+    assert!(ok);
+    assert_eq!(
+        out.matches("16 [REDACTED:github/token]").count(),
+        2,
+        "{out}"
+    );
+    assert!(!out.contains("ghp_phoneFAKE001"));
+}
+
+#[test]
 fn notification_command_runs_once_per_request() {
     let e = Env::new(&[("a/one", "value-0001", &[])]);
     let ph = e.enroll();
@@ -529,4 +556,215 @@ fn notification_command_runs_once_per_request() {
     assert_eq!(fs::read_to_string(&log).unwrap(), "ping\n");
     ph.try_call(&ph.approval(&text, 0));
     assert!(finish(c).0);
+}
+
+/// Turn the vault into a Secure Enclave one whose `age-plugin-se` is a script:
+/// it "shows Touch ID" by waiting for the file `touch`, then hands out the key.
+#[cfg(target_os = "macos")]
+fn fake_touch_id(e: &Env) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    struct Capture(age::x25519::Identity, std::cell::RefCell<Vec<u8>>);
+    impl age::Identity for Capture {
+        fn unwrap_stanza(
+            &self,
+            s: &age_core::format::Stanza,
+        ) -> Option<Result<age_core::format::FileKey, age::DecryptError>> {
+            use age::secrecy::ExposeSecret;
+            let r = self.0.unwrap_stanza(s);
+            if let Some(Ok(k)) = &r {
+                *self.1.borrow_mut() = k.expose_secret().to_vec();
+            }
+            r
+        }
+    }
+    let keys = e.root.join("v/keys");
+    let pass = age::scrypt::Identity::new(PASS.to_string().into());
+    let value = age::decrypt(&pass, &fs::read(keys.join("passphrase.age")).unwrap()).unwrap();
+    let id = age::x25519::Identity::generate();
+    let ct = age::encrypt(&id.to_public(), &value).unwrap();
+    let cap = Capture(id, Default::default());
+    age::decrypt(&cap, &ct).unwrap();
+    fs::write(keys.join("se.age"), ct).unwrap();
+    fs::write(keys.join("se.identity"), plugin_identity()).unwrap();
+    let cfg = e.root.join("v/vault.json");
+    let c = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, c.replace("\"passphrase\"", "\"se\"")).unwrap();
+
+    let bin = e.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let key = openvault::util::base64(cap.1.borrow().as_slice(), false, false);
+    let root = e.root.display();
+    let script = format!(
+        "#!/bin/sh\nwhile read -r l; do [ \"$l\" = '-> done' ] && break; done\nread -r l\n\
+         echo $$ > '{root}/prompt'\nwhile [ ! -e '{root}/touch' ]; do sleep 0.05; done\n\
+         printf -- '-> file-key 0\\n{key}\\n'\nread -r l; read -r l\nprintf -- '-> done\\n\\n'\n"
+    );
+    let plugin = bin.join("age-plugin-se");
+    fs::write(&plugin, script).unwrap();
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// Any syntactically valid identity will do: bech32, prefix `age-plugin-se-`.
+#[cfg(target_os = "macos")]
+fn plugin_identity() -> String {
+    const CHARS: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    fn polymod(v: &[u8]) -> u32 {
+        v.iter().fold(1u32, |c, x| {
+            let top = c >> 25;
+            let c = ((c & 0x1ff_ffff) << 5) ^ u32::from(*x);
+            [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+                .iter()
+                .enumerate()
+                .fold(c, |c, (i, g)| if top >> i & 1 == 1 { c ^ g } else { c })
+        })
+    }
+    let hrp = b"age-plugin-se-";
+    let data = [0u8; 16];
+    let mut v: Vec<u8> = hrp.iter().map(|c| c >> 5).collect();
+    v.push(0);
+    v.extend(hrp.iter().map(|c| c & 31));
+    v.extend(data);
+    v.extend([0; 6]);
+    let sum = polymod(&v) ^ 1;
+    let sum = (0..6).map(|i| (sum >> (5 * (5 - i)) & 31) as u8);
+    let body = data.into_iter().chain(sum);
+    let body: String = body.map(|d| CHARS[d as usize] as char).collect();
+    format!("age-plugin-se-1{body}").to_uppercase()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn touch_id_and_phone_race_and_the_loser_is_withdrawn() {
+    let e = Env::new(&[("a/one", "value-0001", &[]), ("a/two", "value-0002", &[])]);
+    let ph = e.enroll();
+    let bin = fake_touch_id(&e);
+    let run = |name: &str| {
+        let mut c = e.cmd(false);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        c.env("PATH", path)
+            .env_remove("OPENVAULT_NO_PROMPT")
+            .args(["run", "--only", name, "--", "true"]);
+        c.spawn().unwrap()
+    };
+    let prompt = e.root.join("prompt");
+    let prompt_pid = || {
+        let t = Instant::now();
+        loop {
+            if let Some(p) = fs::read_to_string(&prompt)
+                .ok()
+                .filter(|p| p.ends_with('\n'))
+            {
+                fs::remove_file(&prompt).unwrap();
+                return p.trim().to_string();
+            }
+            if t.elapsed() > Duration::from_secs(5) {
+                return String::new();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // The phone answers first: the Touch ID prompt disappears.
+    let c = run("a/one");
+    let text = ph.wait();
+    let pid = prompt_pid();
+    if pid.is_empty() {
+        ph.try_call(&ph.approval(&text, 0));
+        let (_, _, err) = finish(c);
+        assert!(!err.contains("Touch ID here"), "{err}");
+        eprintln!("skipped: this Mac's screen is locked, so Touch ID is not offered");
+        return;
+    }
+    assert_eq!(ph.try_call(&ph.approval(&text, 0)).unwrap()["ok"], true);
+    let (ok, _, err) = finish(c);
+    assert!(ok, "{err}");
+    std::thread::sleep(Duration::from_millis(200));
+    let alive = Command::new("kill").args(["-0", &pid]).output().unwrap();
+    assert!(!alive.status.success(), "prompt still open");
+
+    // Touch ID answers first: the phone's request is settled.
+    let c = run("a/two");
+    let text = ph.wait();
+    prompt_pid();
+    fs::write(e.root.join("touch"), "").unwrap();
+    let (ok, _, err) = finish(c);
+    assert!(ok, "{err}");
+    if let Some(r) = ph.try_call(&ph.approval(&text, 600)) {
+        assert_eq!(r["ok"], false);
+    }
+    assert!(e.audit().contains("at the Mac for 15m"));
+}
+
+/// The iOS app's own protocol code (compiled for the Mac, software keys)
+/// against the real binary: pairing code, approval, denial, a lying request.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_ios_app_code_speaks_the_same_protocol() {
+    let e = Env::new(&[("a/one", "value-0001", &[]), ("a/two", "value-0002", &[])]);
+    let ios = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ios");
+    let bin = e.root.join("harness");
+    let st = Command::new("swiftc")
+        .arg("-o")
+        .arg(&bin)
+        .arg(ios.join("OpenVault/Protocol.swift"))
+        .arg(ios.join("OpenVault/Transport.swift"))
+        .arg(ios.join("harness/main.swift"))
+        .status()
+        .expect("swiftc (Xcode command line tools)");
+    assert!(st.success());
+
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = port.local_addr().unwrap().to_string();
+    drop(port);
+    let mut en = e
+        .cmd(true)
+        .args(["phone", "enroll", "--text", "--addr", &addr])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(en.stderr.take().unwrap());
+    let mut link = String::new();
+    while !link.starts_with('{') {
+        link.clear();
+        assert!(err.read_line(&mut link).unwrap() > 0);
+    }
+    let mut app = Command::new(&bin)
+        .arg(link.trim())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = app.stdin.take().unwrap();
+    let mut from = BufReader::new(app.stdout.take().unwrap());
+    let mut say = |cmd: &str| {
+        writeln!(to, "{cmd}").unwrap();
+        let mut l = String::new();
+        from.read_line(&mut l).unwrap();
+        l.trim().to_string()
+    };
+    let code = say("pair");
+    en.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let mut rest = String::new();
+    err.read_to_string(&mut rest).unwrap();
+    assert_eq!(code.len(), 19, "{code}");
+    assert!(rest.contains(&code), "app shows {code}, Mac: {rest}");
+    assert!(en.wait().unwrap().success());
+
+    // Several rounds: ECDSA signatures come in high-S and low-S form.
+    for _ in 0..6 {
+        let c = e.run("A=a/one,B=a/two");
+        assert_eq!(say("approve 0"), "ok");
+        assert!(finish(c).0);
+    }
+    let c = e.run("A=a/one");
+    assert!(say("lie a/two").contains("does not match"));
+    assert_eq!(say("approve 600"), "ok");
+    assert!(finish(c).0);
+    assert!(finish(e.run("A=a/one")).0);
+    let c = e.run("A=a/two");
+    assert_eq!(say("deny"), "ok");
+    assert!(!finish(c).0);
+    let _ = app.kill();
+    let _ = app.wait();
 }

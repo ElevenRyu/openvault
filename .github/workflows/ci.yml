@@ -34,6 +34,15 @@ jobs:
           hits=$(grep -rln 'allow(unsafe_code)' src | grep -v '^src/platform.rs$' || true)
           if [ -n "$hits" ]; then echo "unsafe allowed outside platform.rs: $hits"; exit 1; fi
 
+  ios:
+    name: iPhone app builds
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: >
+          xcodebuild build -project ios/OpenVault.xcodeproj -scheme OpenVault
+          -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
+
   msrv:
     runs-on: ubuntu-latest
     steps:

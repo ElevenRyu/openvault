@@ -58,7 +58,7 @@ static on Linux).
 ## How it works
 
 ```
-~/.openvault/            (OPENVAULT_HOME)          safe to commit/sync except audit.log & keys/meta.key
+~/.openvault/            (OPENVAULT_HOME)          safe to commit/sync except audit.log, keys/meta.key & phone/
   vault.json             public recipients, unlock mode
   keys/se.age            value key, sealed by the Secure Enclave (Touch ID)
   keys/passphrase.age    …or by an scrypt passphrase (Linux/CI)
@@ -66,13 +66,14 @@ static on Linux).
   keys/meta.age          metadata key, sealed by the value key
   v/9f2c…e1.age          a secret value     (file id = HMAC(name); padded to 256 B)
   m/9f2c…e1.age          its metadata: name, env var, description, tags, scope
+  phone/                 paired iPhone: public keys, per-secret keys sealed to it
   audit.log              hash-chained log of every use (never values)
 ```
 
 * **Two keys, two privileges.** The *metadata key* (cached in the macOS login
   Keychain) lets you and your agents search and list without a prompt. The
   *value key* only comes out of the Secure Enclave after Touch ID (or a typed
-  passphrase), once per command.
+  passphrase), and is dropped again right after.
 * **No lock-in.** Every file is plain age. With the recovery key,
   `age -d -i recovery.txt keys/recovery.age` gives you all keys back.
 * **No crypto written here.** X25519, ChaCha20-Poly1305 and scrypt come from the
@@ -93,28 +94,54 @@ static on Linux).
 | `openvault rm NAME…` | Delete. |
 | `openvault import FILE [--dry-run] [--on-conflict skip\|overwrite\|rename] [--prefix P] [--shred]` | Import; `--undo ID\|last` reverts. |
 | `openvault audit [verify]` | Show / verify the audit log. |
-| `openvault unlock [--for 15m]` / `openvault lock` | Start / end a session: one Touch ID unlocks values until it expires. |
+| `openvault unlock [NAME…] [--for 15m]` / `openvault lock` | Approve secrets ahead of time (no names: all not tagged `confirm`) / end every grant. |
+| `openvault grants` | What is approved right now, where, and for how long. |
+| `openvault phone enroll\|status\|sync\|notify\|remove` | Approve from your iPhone with Face ID. |
 | `openvault mcp` | MCP stdio server for agents. |
 
 `ov` is a short alias for `openvault`.
 
-## Sessions: one Touch ID per 15 minutes
+## Approve once, per secret
 
-The first command that needs a value asks for Touch ID and then starts a short
-**session**. Until it ends, `run` and the MCP server work without asking again:
+The first use of a secret asks for Touch ID. That secret then stays open in that
+project for 15 minutes; every other secret still asks for itself.
 
 ```sh
-openvault unlock --for 30m     # or let the first `run` start one (default 15m)
-openvault run --env GITHUB_TOKEN -- gh pr list   # no prompt
-openvault lock                 # end it now
+openvault run --env GITHUB_TOKEN -- gh pr list   # Touch ID
+openvault run --env GITHUB_TOKEN -- gh pr view   # no prompt
+openvault unlock github/token --for 1h           # approve ahead of time
+openvault grants                                 # what is open now
+openvault lock                                   # end everything
 ```
 
-* Sessions end after their TTL (`"session_ttl": "15m"` in `vault.json`, `0` disables
-  them), on `openvault lock`, when the Mac sleeps, and when the screen locks.
-* Secrets tagged `confirm` always need a fresh Touch ID, even inside a session.
-* The key stays in memory inside a small per-user agent process and never touches disk.
-  Every request it serves is audited with the requesting process.
-  See the [threat model](docs/THREAT_MODEL.md#session-unlock-one-touch-id-per-15-minutes) for what this trades off.
+* Grants end after their time (`"session_ttl": "15m"` in `vault.json`, `0` disables
+  them), on `openvault lock`, when the Mac sleeps, and (if approved at the Mac) when
+  its screen locks.
+* `openvault unlock` without names opens every secret not tagged `confirm`.
+* Secrets tagged `confirm` need a fresh approval for every single use.
+* A small per-user process remembers grants. It holds keys for the approved secrets
+  only, never the vault's key, and never writes them to disk.
+  See the [threat model](docs/THREAT_MODEL.md#grants-approve-an-item-once-use-it-for-a-while).
+
+## Approve from your iPhone
+
+Away from the Mac, approve with Face ID: the phone shows the secret names, the
+project and the process, and you choose how long (once, 15 minutes … 8 hours) or deny.
+These grants stay valid while the Mac's screen is locked, but the Mac must be awake.
+
+1. Install the app from [`ios/`](ios/README.md) with Xcode (no App Store; needs iOS 17,
+   Face ID, and Tailscale on both devices).
+2. At the Mac: `openvault phone enroll`, scan the code in the app, check that both
+   show the same code, type `yes`, Touch ID.
+
+When something needs approval, open the app; requests wait 5 minutes. For a nudge,
+set any command that reaches your phone: `openvault phone notify 'my-notify "openvault"'`.
+It gets no details. New or changed secrets can be approved on the phone after the next
+Touch ID at the Mac (`openvault phone sync` does it right away).
+
+Nothing goes through a server: the phone talks to the Mac's Tailscale address, and only
+while a request is waiting. Approvals are cryptographically bound to one request, and
+values never leave the Mac. [How and why](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id).
 
 ## Using it with agents
 
@@ -189,7 +216,7 @@ reporting: [SECURITY.md](SECURITY.md).
   non-terminals; `--reveal` needs a terminal + Touch ID), output of `run` is
   redacted in several encodings, child env is minimal, per-project allowlist and
   scopes are enforced, every use is in a tamper-evident audit log, and in Secure
-  Enclave mode every use costs a fingerprint. Redaction is a seatbelt, not a
+  Enclave mode every secret needs your fingerprint or face before it opens. Redaction is a seatbelt, not a
   sandbox: a command you let run *has* the secret.
 * **Other local users:** 0700/0600, and openvault refuses to run on loose permissions.
 * **Stolen disk / backup / git remote:** sees ciphertext only — not even names.

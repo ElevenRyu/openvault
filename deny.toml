@@ -6,11 +6,13 @@ all-features = false
 version = 2
 yanked = "deny"
 ignore = [
-    # crypto-bigint 0.5 timing issues: pulled in by age's p256 "tag" recipients /
-    # hpke. openvault never holds a P-256 private key (Secure Enclave keys never
-    # leave the enclave; the plugin does the ECDH), so no secret-dependent p256
-    # arithmetic runs in-process. Remove once age moves to crypto-bigint >= 0.7.6.
-    { id = "RUSTSEC-2026-0387", reason = "no in-process P-256 secret-key operations" },
+    # crypto-bigint 0.5 timing issues, via p256 (age's hpke, and phone approval).
+    # No long-lived P-256 private key is ever in this process: those are in the
+    # Mac's and the iPhone's Secure Enclaves. The only secret P-256 scalars here are
+    # HPKE ephemerals, each used for one seal while a human unlocks at the Mac, so
+    # there is nothing to measure repeatedly; approval signatures are only verified.
+    # Remove once age and hpke move to crypto-bigint >= 0.7.9.
+    { id = "RUSTSEC-2026-0387", reason = "only single-use ephemeral P-256 scalars in-process" },
     # basic-toml is unmaintained: build-time only, inside age's i18n proc-macros.
     { id = "RUSTSEC-2026-0374", reason = "build-time proc-macro dependency of age" },
 ]

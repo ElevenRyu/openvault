@@ -13,11 +13,16 @@ defend against, how, and — just as important — what we do not.
 | Secret metadata (name, env var, description, tags, scope) | `m/<id>.age`, encrypted to the **metadata key** |
 | Value key (X25519) | wrapped by the Secure Enclave (`keys/se.age`) or an scrypt passphrase (`keys/passphrase.age`), and by the recovery key |
 | Metadata key (X25519 + 256-bit HMAC name key) | wrapped by the value key (`keys/meta.age`) and the recovery key; cached in the macOS login Keychain (or a 0600 local file on Linux) |
+| Phone keys (two P-256: open wraps, sign approvals) | in the iPhone's Secure Enclave, Face ID for every use. The Mac has only the public halves (`phone/phone.json`) |
+| Phone wraps | `phone/w/<id>.json`: the age *file key* of one secret, sealed to the phone |
 | Recovery key (X25519) | on paper, offline. Never stored by openvault |
 
 All encryption is [age](https://age-encryption.org) (X25519 + ChaCha20-Poly1305,
-scrypt for passphrases) via the audited `age` crate. openvault contains no
-hand-written cryptography.
+scrypt for passphrases) via the audited `age` crate. Phone approval uses HPKE
+(RFC 9180), ECDSA P-256 and ChaCha20-Poly1305 from the `hpke`, `p256` and
+`chacha20poly1305` crates and Apple's CryptoKit. openvault implements no
+cryptographic primitive itself; how these are combined for phone approval is
+openvault's own design and has not been independently audited.
 
 ## Attackers and mitigations
 
@@ -41,8 +46,8 @@ web page or a README to exfiltrate your keys.
 
 **Limits (be honest):** redaction is a seatbelt, not a sandbox. A child process
 *has* the plaintext; a hostile command can encrypt, compress, reverse or
-slowly leak it through the network. In Secure Enclave mode every `run`/`get`
-needs your fingerprint, so you see each use — that is the real boundary.
+slowly leak it through the network. In Secure Enclave mode every `run`/`get` of a secret that is not currently approved needs your fingerprint or face —
+that is the real boundary.
 An agent with write access to your home directory can also replace the
 `openvault` binary or edit shell rc files; no CLI can defend against that.
 
@@ -70,7 +75,7 @@ is `0600` and opened `O_APPEND`.
 
 ### 4. Compromised git remote / sync folder
 
-Everything outside `audit.log` and `keys/meta.key` (both git-ignored) is
+Everything outside `audit.log`, `keys/meta.key` and `phone/` (git-ignored) is
 safe to sync. A remote attacker sees:
 
 * the **number** of secrets and their sizes rounded up to 256 bytes;
@@ -112,42 +117,97 @@ Exports come from elsewhere and are parsed by code that holds your keys:
 * Secure Enclave support uses the external `age-plugin-se` binary from your
   `PATH`; its integrity is your package manager's responsibility.
 
-## Session unlock (one Touch ID per 15 minutes)
+## Grants (approve an item once, use it for a while)
 
-**Choice: a short-lived per-user agent process, not a Keychain item.**
-After a fresh Touch ID (or `openvault unlock --for 15m`), `openvault __agent`
-holds the value key in `mlock`ed memory and serves decryptions over a Unix
-socket until the TTL ends, `openvault lock` is run, the machine sleeps, or (macOS)
-the screen locks. It then deletes the socket and zeroizes the key.
+Approving a secret opens **that secret, in that project, for a limited time**.
+A short-lived per-user process, `openvault __agent`, remembers grants and
+decrypts on request over a Unix socket. It starts with the first request and
+exits a few seconds after the last grant ended.
 
-Why not a Keychain item with `kSecAttrAccessible…ThisDeviceOnly` + an
-`LAContext` reuse window? The `LAContext` reuse duration lives inside one
-process, so a CLI that exits after every command cannot share it. Making it
-work would mean caching the key in the Keychain itself, which puts key material
-on disk (encrypted by the login keychain). It would also need Objective-C/Swift
-bindings and code signing for the data-protection keychain. The agent keeps
-the "no key material on disk, ever" property and needs no entitlements.
+**The agent does not hold the value key.** A grant is the age *file key* of one
+secret, taken from the approval. The agent is therefore unable, not just
+unwilling, to open anything that was not approved, and replacing a secret's
+value ends its grants.
+
+Why not a Keychain item with an `LAContext` reuse window? The reuse window lives
+inside one process, so a CLI that exits after every command cannot share it, and
+caching keys in the Keychain would put key material on disk.
 
 | Control | Detail |
 |---|---|
-| Key never leaves the agent | clients send *names*; the agent decrypts and returns only those values |
-| Socket | `0600` in a `0700` per-user dir (`$XDG_RUNTIME_DIR/openvault` or `/tmp/openvault-<uid>`, refused if not ours) |
-| Peer check | kernel-provided peer uid (`getpeereid` / `SO_PEERCRED`) must equal ours; rejections are audited |
-| Process hardening | no core dumps, `PT_DENY_ATTACH` / non-dumpable, minimal environment, own process group |
-| Expiry | TTL (default 15 min, `session_ttl` in `vault.json`, `OPENVAULT_SESSION_TTL`, `unlock --for`, max 24 h), `lock`, sleep (wall vs monotonic clock), macOS screen lock (`IOConsoleLocked`) |
-| `confirm` secrets | the **agent** refuses them, so a direct socket client cannot bypass the fresh-Touch-ID rule |
-| Attribution | every session read is audited with the requesting pid and process name |
+| Per item, per project | a grant names one secret and the directory of the governing `.openvault.toml` (or "no project"). `openvault unlock` without names is the explicit exception: all secrets not tagged `confirm`, in any project |
+| Enforced in the agent | allowlist, `--scope`, `confirm` and `confirm_tags` are checked by the agent, so a direct socket client gets no more than the CLI |
+| Proof of approval | a grant is only stored if its file key really opens the item. Claiming "approved" without having unlocked it achieves nothing |
+| `confirm` secrets | released once, to the connection that asked; never stored |
+| Expiry | TTL (default 15 min: `session_ttl`, `OPENVAULT_SESSION_TTL`, `--for`; at most 24 h at the Mac and 8 h from the phone), `openvault lock`, system sleep. Grants approved at the Mac also end when its screen locks; **grants approved on the phone do not** |
+| Socket | `0600` in a `0700` per-user dir; kernel-provided peer uid must equal ours; on macOS clients also check that the server is the openvault executable |
+| Process hardening | no core dumps, `PT_DENY_ATTACH` / non-dumpable, minimal environment, `mlock`ed zeroized keys |
+| Attribution | requests, grants, denials, timeouts and reads are audited with the requesting pid and its parent processes |
 
-**New risk:** while a session is open, any process running as you can ask the
-agent for values. That includes an agent, or a script it writes, talking to the
-socket directly and skipping the CLI's project policy. Mitigations: the session
-is short and visible (`openvault unlock` prints its length), `confirm` secrets are
-never released, the agent keeps the secret *bound* to its name (no swaps), and every
-request lands in the hash-chained audit log with the requesting process. For
-the strictest setup set `session_ttl = "0"`: every use then needs Touch ID.
-Tests: `tests/session.rs` (TTL expiry, lock, confirm refusal incl. direct
-socket, socket permissions, audit attribution, MCP) and `session::tests`
-(peer-uid rejection, kernel peer credentials).
+**Remaining risk:** while an item is granted, any process running as you can get
+*that item* by naming the same project directory. The project of a request is the
+caller's claim: a same-user process can `cd` anywhere, so project scoping
+prevents accidents, not a determined local attacker. For the strictest setup set
+`"session_ttl": "0"`: then every use needs an approval.
+
+Tests: `tests/session.rs`, `session::tests`.
+
+## Approval from the iPhone (Face ID)
+
+`openvault phone enroll` pairs one iPhone running the app in `ios/`. From then on
+a request that is not covered by a grant goes to the phone (and, if someone could
+be at the Mac, to Touch ID at the same time; the first answer wins).
+
+**How an approval works.** At a Touch ID unlock on the Mac, the file key of each
+secret is HPKE-sealed to the phone's Secure Enclave key with the secret's name
+and `confirm` flag as authenticated data (a *wrap*). A request carries a random
+id, the wraps, the limits and a one-time public key made by the agent. After
+Face ID the phone opens the wraps of exactly the items on screen, seals their
+file keys and the chosen duration to the one-time key, and signs that together
+with the hash of the whole request.
+
+| Attack | Why it fails | Test |
+|---|---|---|
+| Same-user process forges an approval | it knows neither the file keys nor the signing key | `forged_and_replayed_approvals_are_rejected` |
+| Replay of an old approval | the one-time key is gone and the signed hash differs | same |
+| Asking for `aws/prod` while the phone shows `github/token`, or hiding `confirm` | the wrap does not open under another name or flag; the phone refuses | `a_lying_mac_process_cannot_get_another_item` |
+| Longer duration or more items than shown | both are inside the signed, sealed answer; the agent enforces the maximum | `forged_and_replayed…`, `approval_must_match_items_ttl_and_keys` |
+| Late, denied or unanswered request | fails closed after 5 minutes | `unanswered_requests_fail_closed_and_cannot_be_approved_late` |
+| Transport attacker (tailnet, relay, LAN) | never sees a value or a usable key; names and denials are sealed with the pairing key; strangers get no reply | `channel_rejects_wrong_key_direction_and_vault` |
+| Substituting another phone | wraps are only made with the value key, for a phone record authenticated by it; at pairing the owner compares a 64-bit code | `pairing_needs_the_same_code_and_the_record_cannot_be_swapped` |
+| Stolen phone | keys need the enrolled face for each use, not the passcode, and are destroyed if Face ID is re-enrolled. Run `openvault phone remove` | (device property) |
+
+**Network.** The agent listens only while a request is waiting, only on the Mac's
+Tailscale address (other than loopback nothing else is accepted, so never a LAN
+or public interface), and needs no `tailscale serve` or `funnel`. No third-party service is
+involved. The optional `--notify` command is told nothing about the request.
+
+**Why an app and not a web page with a passkey.** A page would have to be served
+by the Mac, and an agent running as the same user could serve a changed one:
+showing `github/token` while collecting the passkey's PRF output, which unlocks
+everything. The Face ID sheet for a passkey names the web site, not the secret.
+Hosting the page elsewhere only moves the problem to whoever can publish there.
+
+**What remains.**
+* *Project* and *process* on the phone are the Mac's claims. A same-user process
+  can ask for an item under a false pretext; if you approve, it gets **that item**.
+  Deny what you did not expect.
+* A file key received by an attacker through such a request stays valid until the
+  secret's value is replaced, just like the value itself.
+* Someone who controls your Mac account *and* your Xcode signing identity could
+  install a modified app on a paired development iPhone.
+* The Mac's Touch ID prompt (from `age-plugin-se`) does not say what it is for, and
+  one touch yields the value key. A malicious same-user process that gets you to touch
+  the sensor at the wrong moment can take everything, or pair its own "phone". Do not
+  confirm a prompt you did not expect. Approving on the phone does not have this
+  problem.
+* Tags can be edited without an unlock (`openvault add --meta-only`), so a same-user
+  process can drop `confirm`. The phone then refuses the item until the next unlock at
+  the Mac; after that it is an ordinary item, still needing approval.
+* A same-user process can block approvals (occupy the port, delete `phone/`). It
+  gains nothing by it.
+* Secrets added or changed since the last Touch ID cannot be approved on the phone
+  until you unlock once at the Mac.
 
 ## Out of scope
 
