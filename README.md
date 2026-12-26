@@ -5,7 +5,7 @@ one static binary, no daemon, ~6 ms per read.
 
 ```sh
 brew install age-plugin-se          # macOS: Secure Enclave + Touch ID (optional; passphrase otherwise)
-cargo install --locked --git https://github.com/ElevenRyu/openvault   # installs `openvault` and `ov`
+cargo install --locked --git https://github.com/ElevenRyu/openvault openvault   # installs `openvault` and `ov`
 openvault init                      # write down the recovery key it prints
 openvault add github/token --env GITHUB_TOKEN --desc "GitHub PAT"     # hidden prompt
 openvault run --env GITHUB_TOKEN -- gh api user                       # injected + redacted
@@ -206,6 +206,17 @@ openvault import --undo last                    # or --undo 20261124-101500-ab12
 Conflicts with existing names: `--on-conflict skip` (default), `overwrite`
 (undo restores the old value), or `rename` (`name-2`). Imported exports are
 plaintext — `--shred` overwrites and deletes the file afterwards.
+
+## Updating
+
+Run the install command again with `--force`, then at the Mac, with the screen unlocked:
+
+1. `openvault lock` ends the previous version's agent.
+2. `openvault ls`: macOS asks once whether the new version may use the Keychain item
+   `openvault.meta`. Enter your login password and choose **Always Allow**. Until then
+   every command, including the MCP server, waits for that answer.
+3. Restart agent sessions that were already running; their MCP servers are still the
+   old version.
 
 ## Threat model (summary)
 
