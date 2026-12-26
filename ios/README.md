@@ -24,3 +24,5 @@ With a free Apple account the app stops opening after 7 days until you press Run
   binary by `tests/phone.rs` through `harness/main.swift` (software keys, macOS).
 * `OpenVault/Keys.swift`: Secure Enclave keys and Face ID. The Simulator does not support
   Face ID-bound Secure Enclave keys, so pairing works on a real iPhone only.
+* `OpenVault/Style.swift`: the look shared by all screens and the mark. The app icon is
+  drawn from the same mark by `harness/icon.swift` (how to run it is in the file).

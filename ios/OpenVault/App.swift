@@ -16,6 +16,7 @@ struct OpenVaultApp: App {
                     PairView { enrollment = $0 }
                 }
             }
+            .tint(.primary)
         }
     }
 }
@@ -27,51 +28,108 @@ struct Waiting: Identifiable {
     var id: String { request.id }
 }
 
+enum Notice: Equatable {
+    case approved, denied, invalid
+    /// `request` is set while that request can still be answered.
+    case failed(String, request: String?)
+}
+
 struct RequestsView: View {
     let enrollment: Enrollment
     let unpair: () -> Void
     @Environment(\.scenePhase) private var phase
     @State private var waiting: [Waiting] = []
+    /// The request on screen. It stays there while it waits, whatever else arrives.
+    @State private var current: String?
     /// A refresh that was already under way must not bring these back.
     @State private var answered: Set<String> = []
-    @State private var message: String?
+    @State private var notice: Notice?
     @State private var confirmUnpair = false
 
     var body: some View {
-        List {
-            if let message {
-                Section { Text(message).accessibilityIdentifier("message") }
-            }
-            ForEach(waiting) { w in
-                RequestSection(waiting: w, answer: answer)
-            }
-        }
-        .overlay {
-            if waiting.isEmpty && message == nil {
-                ContentUnavailableView(
-                    "Nothing to approve", systemImage: "checkmark.shield",
-                    description: Text(
-                        "Requests from your Mac appear here while this app is open. Tailscale must be on."
-                    ))
+        Group {
+            if let i = waiting.firstIndex(where: { $0.id == current }) {
+                RequestView(
+                    waiting: waiting[i], position: (i + 1, waiting.count),
+                    warning: warning(for: waiting[i].id), next: next, answer: answer
+                )
+                .id(waiting[i].id)
+            } else {
+                idle.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
             }
         }
         .navigationTitle("OpenVault")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Menu("More", systemImage: "ellipsis.circle") {
-                Button("Unpair this phone", role: .destructive) { confirmUnpair = true }
+            Menu("More", systemImage: "ellipsis") {
+                Button("Unpair this phone", systemImage: "iphone.slash", role: .destructive) {
+                    confirmUnpair = true
+                }
             }
         }
-        .confirmationDialog("Unpair this phone?", isPresented: $confirmUnpair) {
+        .confirmationDialog(
+            "Unpair this phone?", isPresented: $confirmUnpair, titleVisibility: .visible
+        ) {
             Button("Unpair", role: .destructive, action: unpair)
         } message: {
             Text("Also run “openvault phone remove” on the Mac.")
         }
         .task(id: phase) {
+            // An old result says nothing about now.
+            if phase == .background, notice == .approved || notice == .denied { notice = nil }
             while phase == .active, !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+    }
+
+    @ViewBuilder private var idle: some View {
+        switch notice {
+        case nil:
+            Status(
+                title: "Nothing to approve",
+                detail:
+                    "Requests from your Mac appear here while this app is open. Tailscale must be on."
+            ) { Mark().aspectRatio(1, contentMode: .fit) }
+        case .approved:
+            Status(title: "Approved", detail: nil) { symbol("checkmark.circle", .green) }
+        case .denied:
+            Status(title: "Denied", detail: nil) { symbol("xmark.circle", .red) }
+        case .invalid:
+            Status(title: "Invalid request", detail: Self.invalidText) {
+                symbol("exclamationmark.circle", .orange)
+            }
+        case .failed(let text, _):
+            Status(title: "Not approved", detail: text) {
+                symbol("exclamationmark.circle", .orange)
+            }
+        }
+    }
+
+    private func symbol(_ name: String, _ color: Color) -> some View {
+        Image(systemName: name).font(.system(size: 64, weight: .thin)).foregroundStyle(color)
+    }
+
+    private static let invalidText =
+        "Your Mac sent a request that is not valid. It cannot be approved."
+
+    private func warning(for id: String) -> String? {
+        switch notice {
+        case .invalid: return Self.invalidText
+        case .failed(let text, let request) where request == nil || request == id: return text
+        default: return nil
+        }
+    }
+
+    private func next() {
+        guard let i = waiting.firstIndex(where: { $0.id == current }) else { return }
+        current = waiting[(i + 1) % waiting.count].id
+    }
+
+    private func show(_ list: [Waiting]) {
+        waiting = list
+        if !list.contains(where: { $0.id == current }) { current = list.first?.id }
     }
 
     private func refresh() async {
@@ -83,11 +141,17 @@ struct RequestsView: View {
                 Waiting(request: $0, text: t)
             }
         }
-        waiting = valid.filter { !answered.contains($0.id) }
+        let before = Set(waiting.map(\.id))
+        show(valid.filter { !answered.contains($0.id) })
         if valid.count < texts.count {
-            message = "Your Mac sent a request that is not valid. It cannot be approved."
+            notice = .invalid
+        } else if notice == .invalid {
+            if !waiting.isEmpty { notice = nil }
+        } else if case .failed = notice {
+            // Keep the reason readable until there is something new to decide.
+            if waiting.contains(where: { !before.contains($0.id) }) { notice = nil }
         } else if !waiting.isEmpty {
-            message = nil
+            notice = nil
         }
     }
 
@@ -104,14 +168,16 @@ struct RequestsView: View {
             }
             let r = try await Transport.call(msg, enrollment.pairing)
             answered.insert(w.id)
-            waiting.removeAll { $0.id == w.id }
+            show(waiting.filter { $0.id != w.id })
             if r["ok"] as? Bool == true {
-                message = ttl == nil ? "Denied." : "Approved."
+                notice = ttl == nil ? .denied : .approved
             } else {
-                message = "The Mac refused: \(r["error"] as? String ?? "unknown error")"
+                let why = r["error"] as? String ?? "unknown error"
+                notice = .failed("The Mac refused: \(why)", request: nil)
             }
         } catch {
-            message = "Not approved: \(error.localizedDescription)"
+            let what = ttl == nil ? "Not denied" : "Not approved"
+            notice = .failed("\(what): \(error.localizedDescription)", request: w.id)
         }
     }
 }
@@ -125,14 +191,25 @@ func windowText(_ s: UInt32) -> String {
     }
 }
 
-struct RequestSection: View {
+struct RequestView: View {
     let waiting: Waiting
+    let position: (Int, Int)
+    let warning: String?
+    let next: () -> Void
     let answer: (Waiting, UInt32?) async -> Void
     @State private var ttl: UInt32
     @State private var busy = false
+    /// Off for a moment, so a tap meant for the previous request does not count here.
+    @State private var armed = false
 
-    init(waiting: Waiting, answer: @escaping (Waiting, UInt32?) async -> Void) {
+    init(
+        waiting: Waiting, position: (Int, Int), warning: String?, next: @escaping () -> Void,
+        answer: @escaping (Waiting, UInt32?) async -> Void
+    ) {
         self.waiting = waiting
+        self.position = position
+        self.warning = warning
+        self.next = next
         self.answer = answer
         _ttl = State(initialValue: waiting.request.defaultTtl)
     }
@@ -145,37 +222,112 @@ struct RequestSection: View {
 
     var body: some View {
         let r = waiting.request
-        Section {
-            ForEach(r.items, id: \.name) { i in
-                VStack(alignment: .leading) {
-                    Text(i.name).font(.headline.monospaced())
+        Page {
+            VStack(alignment: .leading, spacing: 24) {
+                if position.1 > 1 {
+                    HStack {
+                        Text("Request \(position.0) of \(position.1)").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Next", action: next).fontWeight(.medium).disabled(busy)
+                    }
+                    .font(.subheadline)
+                }
+                if let warning {
+                    Label(warning, systemImage: "exclamationmark.circle")
+                        .font(.subheadline).foregroundStyle(.orange)
+                        .accessibilityIdentifier("message")
+                }
+                Text(r.items.count == 1 ? "Use this secret?" : "Use these \(r.items.count) secrets?")
+                    .font(.title.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                items
+                VStack(alignment: .leading, spacing: 16) {
+                    fact("Project", r.project ?? "none")
+                    fact("Process", r.process)
+                }
+                Text(
+                    "Names are verified by this phone. Project and process are what the Mac reports. Values stay on the Mac."
+                )
+                .font(.footnote).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } actions: {
+            allowFor
+            TimelineView(.periodic(from: .now, by: 1)) { t in
+                VStack(spacing: 12) {
+                    timeLeft(at: t.date)
+                    Button("Approve with Face ID", systemImage: "faceid") { act(ttl) }
+                        .buttonStyle(PrimaryButton())
+                        .accessibilityIdentifier("approve")
+                        .disabled(r.isExpired)
+                }
+            }
+            Button("Deny", role: .destructive) { act(nil) }
+                .buttonStyle(SecondaryButton())
+                .accessibilityIdentifier("deny")
+        }
+        .disabled(busy)
+        .allowsHitTesting(armed)
+        .task {
+            try? await Task.sleep(for: .milliseconds(500))
+            armed = true
+        }
+    }
+
+    private var items: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(waiting.request.items, id: \.name) { i in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(i.name).font(.body.weight(.semibold).monospaced())
                     if i.once || i.confirm {
                         Label("Needs approval every time", systemImage: "exclamationmark.shield")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.footnote).foregroundStyle(.orange)
                     }
                 }
             }
-            LabeledContent("Project", value: r.project ?? "none")
-            LabeledContent("Process", value: r.process)
-            if r.maxTtl == 0 {
-                LabeledContent("Allow for", value: windowText(0))
+        }
+        .panel()
+    }
+
+    private func fact(_ name: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(name).font(.footnote).foregroundStyle(.secondary)
+            Text(value)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var allowFor: some View {
+        HStack {
+            Text("Allow for")
+            Spacer()
+            if waiting.request.maxTtl == 0 {
+                Text(windowText(0)).fontWeight(.medium)
             } else {
                 Picker("Allow for", selection: $ttl) {
                     ForEach(choices, id: \.self) { Text(windowText($0)).tag($0) }
                 }
+                .labelsHidden()
+                .padding(.trailing, -12)  // the menu's own inset
+                .accessibilityIdentifier("duration")
             }
-            Button("Approve with Face ID", systemImage: "faceid") { act(ttl) }
-                .accessibilityIdentifier("approve")
-            Button("Deny", systemImage: "xmark", role: .destructive) { act(nil) }
-                .accessibilityIdentifier("deny")
-        } header: {
-            Text(r.items.count == 1 ? "Use this secret?" : "Use these \(r.items.count) secrets?")
-        } footer: {
-            Text(
-                "Names are verified by this phone. Project and process are what the Mac reports. Values stay on the Mac."
-            )
         }
-        .disabled(busy)
+        .frame(minHeight: 44)
+    }
+
+    private func timeLeft(at now: Date) -> some View {
+        // Clamped: the number comes from the Mac.
+        let s = Int(min(max(Double(waiting.request.expires) - now.timeIntervalSince1970, 0), 86400))
+        return HStack {
+            Text("Time left")
+            Spacer()
+            Text(s == 0 ? "expired" : String(format: "%d:%02d", s / 60, s % 60))
+                .fontWeight(.medium).monospacedDigit()
+                .foregroundStyle(s == 0 ? .red : s < 60 ? .orange : .primary)
+        }
+        .frame(minHeight: 32)
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .combine)
     }
 
     private func act(_ ttl: UInt32?) {
