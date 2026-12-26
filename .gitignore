@@ -4,3 +4,7 @@
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+
+# Xcode
+xcuserdata/
+*.xcuserstate

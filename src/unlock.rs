@@ -34,7 +34,7 @@ pub enum Auth {
     Interactive,
     /// Key material came from the environment (CI). Holder already has root access.
     Environment,
-    /// Served by a live session agent (unlocked earlier by a human, within its TTL).
+    /// Served by the session agent: a live grant, or an approval just given.
     Session,
 }
 
@@ -149,7 +149,7 @@ pub fn init(home: &Path, opts: &InitOptions) -> Result<InitResult> {
     let meta_cache = store_meta_cache(home, &cfg, &meta)?;
     util::write_atomic(
         &home.join(".gitignore"),
-        b"# local-only state; everything else is ciphertext and safe to sync\naudit.log\nkeys/meta.key\n",
+        b"# local-only state; everything else is ciphertext and safe to sync\naudit.log\nkeys/meta.key\nphone/\n",
     )?;
     util::write_atomic(&home.join("vault.json"), &serde_json::to_vec_pretty(&cfg)?)?;
 

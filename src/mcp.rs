@@ -20,7 +20,9 @@ const SUPPORTED: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "openvault holds the user's secrets (API keys, tokens, passwords). \
 Use `search` or `list_env` to find what exists, then `run` to execute a command with secrets \
-injected as environment variables. You never see secret values: they are redacted from output. \
+injected as environment variables. The first use of each secret waits (up to 5 minutes) for the \
+user to approve it with Touch ID or on their iPhone, so tell them before you call `run`. You never \
+see secret values: they are redacted from output. \
 Never ask the user to paste a secret into the chat; if one is missing, ask them to run \
 `openvault add <name>` themselves.";
 

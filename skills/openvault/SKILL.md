@@ -19,12 +19,17 @@ must not try to.
 3. **Never write secret values to files**, `.env` files, logs or commit messages,
    and never try to decode `[REDACTED:…]` output.
 4. Do not edit `.openvault.toml` to widen access unless the user asked you to.
-5. A Touch ID prompt on the user's Mac is expected the first time you use a secret
-   (and then about every 15 minutes, or every time for secrets tagged `confirm`).
-   Tell the user why you need it. If a command fails with "a fresh Touch ID …
-   unlock is required", ask the user to run `openvault unlock` — never try to
-   obtain the key or talk to the session socket yourself.
-6. Never run `openvault unlock`, `openvault lock` or `openvault init` on the user's behalf
+5. The first use of each secret waits for the user to approve it: Touch ID at the
+   Mac, or the OpenVault app on their iPhone. **Before** you run the command, tell the
+   user which secret you need and why, and that a request is coming; the command
+   blocks for up to 5 minutes. After approval the same secret works in the same
+   project without asking for a while (secrets tagged `confirm` ask every time).
+   Request only the secrets the command needs.
+6. "denied on the phone" is an answer: stop and ask the user, do not retry. After
+   "nobody approved it in time", ask before trying again. If it says "a fresh Touch ID
+   … is required" or "new or changed since the last Touch ID", the user has to unlock
+   once at the Mac. Never try to obtain a key or talk to the session socket yourself.
+7. Never run `openvault unlock`, `lock`, `init` or `phone …` on the user's behalf
    unless they ask.
 
 ## Discover

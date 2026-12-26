@@ -162,6 +162,72 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Full path of the executable a process runs (macOS only).
+#[cfg(target_os = "macos")]
+pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: buffer pointer and size describe `buf`, which outlives the call.
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(buf).into())
+}
+
+/// Parent of any process (best effort; used to describe who asks for a secret).
+pub fn parent_of(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // "pid (comm) state ppid …": comm may contain spaces and parentheses.
+        stat[stat.rfind(')')? + 1..]
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: proc_bsdinfo is plain old data, for which all-zero is valid.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: the out-pointer and its size describe `info`.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            )
+        };
+        (n == size).then_some(info.pbi_ppid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Terminate a whole process group that we started.
+pub fn kill_group(pgid: u32) {
+    if pgid > 1 {
+        // SAFETY: killpg has no memory-safety preconditions.
+        unsafe {
+            libc::killpg(pgid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+}
+
 /// Credentials of the process on the other end of a Unix socket: (uid, pid).
 /// Uses `getpeereid` + `LOCAL_PEERPID` on macOS and `SO_PEERCRED` on Linux;
 /// the kernel fills these in, so the peer cannot lie about them.
