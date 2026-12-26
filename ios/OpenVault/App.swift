@@ -197,6 +197,7 @@ struct RequestView: View {
     let warning: String?
     let next: () -> Void
     let answer: (Waiting, UInt32?) async -> Void
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var ttl: UInt32
     @State private var busy = false
     /// Off for a moment, so a tap meant for the previous request does not count here.
@@ -297,10 +298,22 @@ struct RequestView: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// Label and value on one line, or stacked when the text is very large.
+    private func row<V: View>(_ name: String, @ViewBuilder _ value: () -> V) -> some View {
+        let stacked = textSize.isAccessibilitySize
+        let layout =
+            stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout())
+        return layout {
+            Text(name)
+            if !stacked { Spacer() }
+            value().fixedSize()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var allowFor: some View {
-        HStack {
-            Text("Allow for")
-            Spacer()
+        row("Allow for") {
             if waiting.request.maxTtl == 0 {
                 Text(windowText(0)).fontWeight(.medium)
             } else {
@@ -308,7 +321,7 @@ struct RequestView: View {
                     ForEach(choices, id: \.self) { Text(windowText($0)).tag($0) }
                 }
                 .labelsHidden()
-                .padding(.trailing, -12)  // the menu's own inset
+                .padding(textSize.isAccessibilitySize ? .leading : .trailing, -12)  // the menu's own inset
                 .accessibilityIdentifier("duration")
             }
         }
@@ -318,9 +331,7 @@ struct RequestView: View {
     private func timeLeft(at now: Date) -> some View {
         // Clamped: the number comes from the Mac.
         let s = Int(min(max(Double(waiting.request.expires) - now.timeIntervalSince1970, 0), 86400))
-        return HStack {
-            Text("Time left")
-            Spacer()
+        return row("Time left") {
             Text(s == 0 ? "expired" : String(format: "%d:%02d", s / 60, s % 60))
                 .fontWeight(.medium).monospacedDigit()
                 .foregroundStyle(s == 0 ? .red : s < 60 ? .orange : .primary)
