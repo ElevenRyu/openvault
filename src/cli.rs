@@ -23,13 +23,14 @@ use crate::run::{self, Request};
 use crate::session;
 use crate::sync;
 use crate::unlock::{self, Auth};
+use crate::update;
 use crate::util;
 use crate::vault::{self, Meta, MetaKeys, Vault};
 
 #[derive(Parser)]
 #[command(
     name = "openvault",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("OPENVAULT_COMMIT"), ")"),
     about = "Agent-safe secrets vault: age-encrypted, Touch ID gated, no daemon.",
     long_about = "openvault keeps secrets as age-encrypted files and hands them to programs \
                   (and AI agents) as environment variables without ever showing the values.\n\n\
@@ -201,6 +202,13 @@ enum Cmd {
     },
     /// Serve the agent tools (search, list_env, run) over MCP stdio.
     Mcp,
+    /// Update to the latest main: fetch over HTTPS, build here, swap the binary.
+    /// Only a person at a terminal can do it (Touch ID).
+    Update {
+        /// Only show the installed and the latest commit.
+        #[arg(long)]
+        check: bool,
+    },
     /// Internal: the session agent process.
     #[command(name = "__agent", hide = true)]
     Agent,
@@ -408,11 +416,103 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             session::serve_agent()?;
             Ok(0)
         }
+        Cmd::Update { check } => cmd_update(check),
         Cmd::Mcp => {
             mcp::serve()?;
             Ok(0)
         }
     }
+}
+
+fn cmd_update(check: bool) -> Result<i32> {
+    let at_terminal = util::stdin_is_tty() && util::stdout_is_tty() && io::stderr().is_terminal();
+    if !check && !at_terminal {
+        bail!("only a person at a terminal can update openvault; `openvault update --check` works anywhere");
+    }
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    let work = update::Workspace::new(&Path::new(&home).join(".cache/openvault"))?;
+    let source = update::Source::official();
+    let fetched = update::fetch(&source, &work)?;
+    println!("installed: {}", update::COMMIT);
+    println!("latest:    {}", fetched.head);
+    let commits = update::new_commits(&source, &fetched, update::COMMIT)?;
+    match &commits {
+        Some(c) if c.is_empty() => {
+            println!("openvault is up to date.");
+            return Ok(0);
+        }
+        Some(c) => {
+            println!("\nNew on main:");
+            for line in c {
+                println!("  {line}");
+            }
+        }
+        None => println!("\nThe installed build does not know its commit."),
+    }
+    if check {
+        println!("\nRun `openvault update` to install it.");
+        return Ok(0);
+    }
+
+    let exe = std::env::current_exe()?.canonicalize()?;
+    eprint!("\nBuild this and replace {}? [y/N] ", exe.display());
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        eprintln!("openvault: not updated");
+        return Ok(1);
+    }
+    // A typed "y" can be faked through a pseudo-terminal; Touch ID cannot.
+    let vault_dir = vault::home_dir()?;
+    let v = vault_dir
+        .join("vault.json")
+        .exists()
+        .then(Vault::open)
+        .transpose()?;
+    if let Some(v) = &v {
+        drop(unlock::value_key(v, true)?);
+    }
+
+    let built = update::build(&source, &work, &fetched)
+        .context("not updated; the installed version is unchanged")?;
+    // The old session agent only serves the old binary.
+    if let Some(v) = &v {
+        session::lock(v)?;
+    }
+    update::install(&built, &exe)?;
+    eprintln!("openvault: updated to {}", update::short(&fetched.head));
+    if let Some(v) = &v {
+        audit::record(
+            &v.home,
+            "update",
+            &[],
+            true,
+            Some(format!("{} -> {}", update::COMMIT, fetched.head)),
+            "cli",
+        )?;
+        // Let the Keychain question come up now, while somebody is here to answer
+        // it, and not in the middle of an agent's next command.
+        if cfg!(target_os = "macos") {
+            eprintln!(
+                "openvault: macOS may ask to let the new version use `openvault.meta`: \
+                 enter your login password and choose Always Allow."
+            );
+            let ok = std::process::Command::new(&exe)
+                .arg("ls")
+                .stdout(std::process::Stdio::null())
+                .status()?
+                .success();
+            if !ok {
+                eprintln!(
+                    "openvault: the new version could not list the vault; run `openvault ls`"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "openvault: restart running agent sessions; their MCP servers are still the old version."
+    );
+    Ok(0)
 }
 
 fn cmd_init(
