@@ -61,7 +61,8 @@ impl Phone {
 
     fn try_call(&self, msg: &Value) -> Option<Value> {
         let mut s = TcpStream::connect(self.addr).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // macOS refuses this if the peer is already gone.
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
         let line = chan_seal(&self.pair_key, &self.vault, Dir::ToMac, msg).unwrap();
         s.write_all(format!("{line}\n").as_bytes()).ok()?;
         let mut out = String::new();
@@ -195,7 +196,8 @@ impl Env {
         let base = 20000 + (std::process::id() % 900) as u16 * 10;
         let port = (0..500)
             .map(|_| base + NEXT.fetch_add(1, Ordering::SeqCst))
-            .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
+            // Not by binding: a child of another test could inherit that socket.
+            .find(|p| TcpStream::connect(("127.0.0.1", *p)).is_err())
             .unwrap();
         let addr = format!("127.0.0.1:{port}");
         let mut c = self
@@ -207,8 +209,8 @@ impl Env {
         let mut err = BufReader::new(c.stderr.take().unwrap());
         let mut line = String::new();
         while !line.starts_with('{') {
-            line.clear();
-            assert!(err.read_line(&mut line).unwrap() > 0);
+            let before = std::mem::take(&mut line);
+            assert!(err.read_line(&mut line).unwrap() > 0, "{before}");
         }
         let ph = Phone::new(&line);
         let mut p = ph.paired();
@@ -762,9 +764,312 @@ fn the_ios_app_code_speaks_the_same_protocol() {
     assert_eq!(say("approve 600"), "ok");
     assert!(finish(c).0);
     assert!(finish(e.run("A=a/one")).0);
-    let c = e.run("A=a/two");
-    assert_eq!(say("deny"), "ok");
-    assert!(!finish(c).0);
+    // The push address, with the environment read from the signing profile.
+    let profile = e.root.join("embedded.mobileprovision");
+    for env in ["development", "production"] {
+        let plist = format!(
+            "<key>aps-environment</key>\n\t<string>{env}</string><key>x</key><string>development</string>"
+        );
+        fs::write(&profile, [b"\x30\x82\xff", plist.as_bytes()].concat()).unwrap();
+        let c = e.run("A=a/two");
+        assert_eq!(say(&format!("push {}", profile.display())), "ok");
+        let a = fs::read(e.root.join("v/phone/push.json")).unwrap();
+        let a: Value = serde_json::from_slice(&a).unwrap();
+        assert_eq!(
+            (a["env"].as_str(), a["token"].as_str()),
+            (Some(env), Some("ab01"))
+        );
+        assert_eq!(say("deny"), "ok");
+        assert!(!finish(c).0);
+    }
     let _ = app.kill();
     let _ = app.wait();
+}
+
+// ------------------------------------------------------ push notifications
+
+/// APNs as far as this Mac can tell: HTTP/2 on loopback, with prior knowledge.
+#[cfg(target_os = "macos")]
+mod apns {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::{Arc, Mutex};
+
+    pub struct Push {
+        pub path: String,
+        pub headers: BTreeMap<String, String>,
+        pub body: Value,
+    }
+
+    pub struct Server {
+        pub url: String,
+        pub got: Receiver<Push>,
+        /// Status and reason of the next answers; status 0: never answer.
+        pub answer: Arc<Mutex<(u16, &'static str)>>,
+    }
+
+    impl Server {
+        pub fn next(&self) -> Push {
+            self.got.recv_timeout(Duration::from_secs(10)).unwrap()
+        }
+    }
+
+    pub fn server() -> Server {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let (tx, got) = channel();
+        let answer = Arc::new(Mutex::new((200, "")));
+        let ans = Arc::clone(&answer);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::TcpListener::from_std(l).unwrap();
+                loop {
+                    let (s, _) = l.accept().await.unwrap();
+                    let (tx, ans) = (tx.clone(), Arc::clone(&ans));
+                    tokio::spawn(async move {
+                        let mut c = h2::server::handshake(s).await.unwrap();
+                        let mut open = vec![];
+                        while let Some(Ok((req, mut reply))) = c.accept().await {
+                            let (tx, ans) = (tx.clone(), Arc::clone(&ans));
+                            open.push(tokio::spawn(async move {
+                                let (head, mut b) = req.into_parts();
+                                let mut body = vec![];
+                                while let Some(Ok(d)) = b.data().await {
+                                    let _ = b.flow_control().release_capacity(d.len());
+                                    body.extend_from_slice(&d);
+                                }
+                                assert_eq!(head.method, "POST");
+                                let h = head.headers.iter();
+                                let _ = tx.send(Push {
+                                    path: head.uri.path().into(),
+                                    headers: h
+                                        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().into()))
+                                        .collect(),
+                                    body: serde_json::from_slice(&body).unwrap(),
+                                });
+                                let (status, reason) = *ans.lock().unwrap();
+                                if status == 0 {
+                                    std::future::pending::<()>().await;
+                                }
+                                let r = http::Response::builder().status(status).body(()).unwrap();
+                                let mut out = reply.send_response(r, status == 200).unwrap();
+                                if status != 200 {
+                                    let b = json!({"reason": reason}).to_string();
+                                    out.send_data(b.into(), true).unwrap();
+                                }
+                            }));
+                        }
+                    });
+                }
+            });
+        });
+        Server { url, got, answer }
+    }
+
+    pub fn address(token: &str) -> Value {
+        json!({"token": token, "topic": "io.example.app", "env": "development"})
+    }
+
+    /// `phone push KEY.p8 …` with a phone that answers. Returns the public key.
+    pub fn set_up(e: &Env, ph: &Phone, s: &Server) -> p256::ecdsa::VerifyingKey {
+        use p256::pkcs8::EncodePrivateKey;
+        let key = p256::SecretKey::random(&mut OsRng);
+        let pem = key.to_pkcs8_pem(Default::default()).unwrap();
+        let file = e.root.join("AuthKey.p8");
+        fs::write(&file, pem.as_bytes()).unwrap();
+        let mut c = e.cmd(false);
+        c.env("OPENVAULT_TEST_APNS", &s.url)
+            .args(["phone", "push"])
+            .arg(&file)
+            .args(["--key-id", "ABC123DEFG", "--team-id", "DEF123GHIJ"]);
+        let mut c = c.spawn().unwrap();
+        // First contact: only now is the app told to ask for permission.
+        let t = Instant::now();
+        let r = loop {
+            if let Some(r) = ph.try_call(&json!({"op": "pending"})) {
+                break r;
+            }
+            if c.try_wait().unwrap().is_some() || t.elapsed() > Duration::from_secs(10) {
+                let _ = c.kill();
+                panic!("no contact: {}", finish(c).2);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(r["push"], true);
+        ph.try_call(&json!({"op": "pending", "push": address(&"aa01".repeat(16))}));
+        let (ok, out, err) = finish(c);
+        assert!(ok, "{err}");
+        // The import never shows the key, in any form.
+        let raw = hex(key.to_bytes().as_slice());
+        let line = pem.lines().nth(1).unwrap();
+        assert!(!(out + &err).contains(&raw) && !err.contains(line));
+        fs::remove_file(&file).unwrap();
+        let test = s.next();
+        assert_eq!(test.path, format!("/3/device/{}", "aa01".repeat(16)));
+        assert!(test.body.get("id").is_none());
+        p256::ecdsa::VerifyingKey::from(key.public_key())
+    }
+
+    pub fn run(e: &Env, s: &Server) -> Child {
+        let mut c = e.cmd(false);
+        c.env("OPENVAULT_TEST_APNS", &s.url)
+            .args(["run", "--only", "a/one", "--", "true"]);
+        c.spawn().unwrap()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unb64(s: &str) -> Vec<u8> {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let (mut out, mut acc, mut bits) = (vec![], 0u32, 0);
+    for c in s.bytes() {
+        acc = acc << 6 | A.iter().position(|a| *a == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_push_carries_only_the_request_id_and_a_valid_token() {
+    use p256::ecdsa::signature::Verifier;
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    let public = apns::set_up(&e, &ph, &s);
+
+    let c = apns::run(&e, &s);
+    let r: Request = serde_json::from_str(&ph.wait()).unwrap();
+    let p = s.next();
+    // Exactly this and nothing else: no names, project, process or requester.
+    assert_eq!(
+        p.body,
+        json!({"aps": {"alert": {"title": "OpenVault", "body": "Your Mac is waiting for your approval."},
+            "sound": "default"}, "id": r.id})
+    );
+    assert_eq!(p.path, format!("/3/device/{}", "aa01".repeat(16)));
+    let h = |k: &str| p.headers[k].as_str();
+    assert_eq!(h("apns-topic"), "io.example.app");
+    assert_eq!(h("apns-push-type"), "alert");
+    assert_eq!(h("apns-priority"), "10");
+    let left = h("apns-expiration").parse::<u64>().unwrap();
+    assert!(left.abs_diff(r.expires) <= 2, "{left} {}", r.expires);
+    // Nothing of the request hides in the headers either.
+    assert!(!format!("{:?}", p.headers).contains("a/one"));
+
+    let token = h("authorization").strip_prefix("bearer ").unwrap();
+    let (signed, sig) = token.rsplit_once('.').unwrap();
+    let sig = p256::ecdsa::Signature::from_slice(&unb64(sig)).unwrap();
+    public.verify(signed.as_bytes(), &sig).unwrap();
+    let (head, claims) = signed.split_once('.').unwrap();
+    let json = |s: &str| serde_json::from_slice::<Value>(&unb64(s)).unwrap();
+    assert_eq!(json(head), json!({"alg": "ES256", "kid": "ABC123DEFG"}));
+    assert_eq!(json(claims)["iss"], "DEF123GHIJ");
+    assert!(json(claims)["iat"].as_u64().unwrap().abs_diff(r.created) < 60);
+
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    // One push per request, and the token is reused by the next agent process.
+    assert!(s.got.try_recv().is_err());
+    assert!(e.cmd(false).arg("lock").status().unwrap().success());
+    let c = apns::run(&e, &s);
+    ph.wait();
+    assert_eq!(s.next().headers["authorization"], h("authorization"));
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    assert!(!e.audit().contains(&"aa01".repeat(16)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_slow_or_refused_push_does_not_affect_the_approval() {
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    apns::set_up(&e, &ph, &s);
+
+    *s.answer.lock().unwrap() = (0, "");
+    let t = Instant::now();
+    let c = apns::run(&e, &s);
+    s.next(); // Apple has it and never answers.
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+
+    // The app is gone from the phone: approval still works, the address is dropped.
+    *s.answer.lock().unwrap() = (410, "Unregistered");
+    let c = apns::run(&e, &s);
+    s.next();
+    let file = e.root.join("v/phone/push.json");
+    let t = Instant::now();
+    while file.exists() {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    assert!(e.audit().contains("410 Unregistered"));
+    let c = apns::run(&e, &s);
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    assert!(s.got.try_recv().is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_push_address_follows_the_pairing() {
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    apns::set_up(&e, &ph, &s);
+
+    // A new token arrives with the app's next poll and is used from then on.
+    let c = apns::run(&e, &s);
+    assert_eq!(s.next().path, format!("/3/device/{}", "aa01".repeat(16)));
+    ph.wait();
+    for bad in ["", "../aa", "zz"] {
+        ph.try_call(&json!({"op": "pending", "push": apns::address(bad)}));
+    }
+    ph.try_call(&json!({"op": "pending", "push": apns::address(&"bb02".repeat(16))}));
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    let c = apns::run(&e, &s);
+    assert_eq!(s.next().path, format!("/3/device/{}", "bb02".repeat(16)));
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+
+    // An address that belongs to another phone is not used.
+    let file = e.root.join("v/phone/push.json");
+    let good = fs::read_to_string(&file).unwrap();
+    let mut a: Value = serde_json::from_str(&good).unwrap();
+    a["phone"] = json!("04ff");
+    fs::write(&file, a.to_string()).unwrap();
+    let c = apns::run(&e, &s);
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    assert!(s.got.try_recv().is_err());
+    fs::write(&file, good).unwrap();
+
+    // Without the key nothing is sent; unpairing deletes the address.
+    let mut off = e.cmd(false);
+    off.env("OPENVAULT_TEST_APNS", &s.url);
+    let off = off.args(["phone", "push", "--off"]).status().unwrap();
+    assert!(off.success());
+    let c = apns::run(&e, &s);
+    assert_eq!(ph.approve(0)["ok"], true);
+    assert!(finish(c).0);
+    assert!(s.got.try_recv().is_err());
+    let rm = e.cmd(false).args(["phone", "remove"]).status().unwrap();
+    assert!(rm.success() && !file.exists());
 }

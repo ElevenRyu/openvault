@@ -107,6 +107,21 @@ enum Wire {
         return try JSONSerialization.jsonObject(with: pt) as? [String: Any] ?? [:]
     }
 
+    // MARK: push
+
+    /// What the Mac needs to ring this phone. The signing profile says which of
+    /// Apple's two push services the app belongs to; apps from the store have none.
+    static func pushAddress(token: Data, topic: String, profile: Data?) -> [String: String] {
+        var env = "production"
+        if let p = profile, let key = p.range(of: Data("<key>aps-environment</key>".utf8)),
+            let end = p[key.upperBound...].range(of: Data("</string>".utf8)),
+            p[key.upperBound..<end.lowerBound].range(of: Data("development".utf8)) != nil
+        {
+            env = "development"
+        }
+        return ["token": token.hex, "topic": topic, "env": env]
+    }
+
     // MARK: approval
 
     /// Open the wraps of exactly the listed items (each only opens under the name

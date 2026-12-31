@@ -1,7 +1,9 @@
 import SwiftUI
+import UserNotifications
 
 @main
 struct OpenVaultApp: App {
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
     @State private var enrollment = Enrollment.load()
 
     var body: some Scene {
@@ -9,6 +11,7 @@ struct OpenVaultApp: App {
             NavigationStack {
                 if let e = enrollment {
                     RequestsView(enrollment: e) {
+                        Push.shared.stop()
                         Enrollment.delete()
                         enrollment = nil
                     }
@@ -30,6 +33,8 @@ struct Waiting: Identifiable {
 
 enum Notice: Equatable {
     case approved, denied, invalid
+    /// The request of a tapped notification is not waiting any more.
+    case gone
     /// `request` is set while that request can still be answered.
     case failed(String, request: String?)
 }
@@ -45,10 +50,16 @@ struct RequestsView: View {
     @State private var answered: Set<String> = []
     @State private var notice: Notice?
     @State private var confirmUnpair = false
+    /// Polls without an answer from the Mac since a notification was tapped.
+    @State private var silent = 0
+    private var push: Push { .shared }
 
     var body: some View {
         Group {
-            if let i = waiting.firstIndex(where: { $0.id == current }) {
+            if push.opened != nil {
+                // Never show another or an old request in place of the one that was tapped.
+                searching.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
+            } else if let i = waiting.firstIndex(where: { $0.id == current }) {
                 RequestView(
                     waiting: waiting[i], position: (i + 1, waiting.count),
                     warning: warning(for: waiting[i].id), next: next, answer: answer
@@ -75,8 +86,17 @@ struct RequestsView: View {
             Text("Also run “openvault phone remove” on the Mac.")
         }
         .task(id: phase) {
-            // An old result says nothing about now.
-            if phase == .background, notice == .approved || notice == .denied { notice = nil }
+            // An old result or request says nothing about now.
+            if phase == .background {
+                if notice == .approved || notice == .denied || notice == .gone { notice = nil }
+                waiting = []
+                // Not a fresh one: the app may be starting because of that tap.
+                if silent >= 3 { push.opened = nil }
+            }
+            if phase == .active {
+                UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+                if push.address == nil { await push.registerIfAllowed() }
+            }
             while phase == .active, !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .seconds(2))
@@ -100,10 +120,26 @@ struct RequestsView: View {
             Status(title: "Invalid request", detail: Self.invalidText) {
                 symbol("exclamationmark.circle", .orange)
             }
+        case .gone:
+            Status(title: "Not waiting any more", detail: Self.goneText) {
+                symbol("clock.badge.xmark", .secondary)
+            }
         case .failed(let text, _):
             Status(title: "Not approved", detail: text) {
                 symbol("exclamationmark.circle", .orange)
             }
+        }
+    }
+
+    @ViewBuilder private var searching: some View {
+        if silent < 3 {
+            ProgressView("Asking your Mac…")
+        } else {
+            Status(
+                title: "Your Mac does not answer",
+                detail:
+                    "The request was probably answered or has expired. If not, check that Tailscale is on. Still trying."
+            ) { symbol("clock.badge.questionmark", .secondary) }
         }
     }
 
@@ -114,9 +150,12 @@ struct RequestsView: View {
     private static let invalidText =
         "Your Mac sent a request that is not valid. It cannot be approved."
 
+    private static let goneText = "This request was answered, cancelled or has expired."
+
     private func warning(for id: String) -> String? {
         switch notice {
         case .invalid: return Self.invalidText
+        case .gone: return "The request you opened is not waiting any more. This is another one."
         case .failed(let text, let request) where request == nil || request == id: return text
         default: return nil
         }
@@ -134,7 +173,12 @@ struct RequestsView: View {
 
     private func refresh() async {
         // The Mac only listens while something is waiting, so no answer means nothing to do.
-        let r = try? await Transport.call(["op": "pending"], enrollment.pairing)
+        var ask: [String: Any] = ["op": "pending"]
+        ask["push"] = push.address
+        let opened = push.opened
+        let r = try? await Transport.call(ask, enrollment.pairing)
+        // The app was suspended meanwhile: this answer may be old.
+        if Task.isCancelled { return }
         let texts = r?["requests"] as? [String] ?? []
         let valid = texts.compactMap { t in
             (try? ApprovalRequest.parse(t, for: enrollment.pairing)).map {
@@ -147,12 +191,25 @@ struct RequestsView: View {
             notice = .invalid
         } else if notice == .invalid {
             if !waiting.isEmpty { notice = nil }
-        } else if case .failed = notice {
-            // Keep the reason readable until there is something new to decide.
-            if waiting.contains(where: { !before.contains($0.id) }) { notice = nil }
-        } else if !waiting.isEmpty {
-            notice = nil
+        } else {
+            switch notice {
+            case .failed, .gone:
+                // Keep the reason readable until there is something new to decide.
+                if waiting.contains(where: { !before.contains($0.id) }) { notice = nil }
+            default: if !waiting.isEmpty { notice = nil }
+            }
         }
+        if let id = opened, id == push.opened {
+            silent = r == nil ? silent + 1 : 0
+            if waiting.contains(where: { $0.id == id }) {
+                current = id
+                push.opened = nil
+            } else if r != nil {
+                if notice != .invalid { notice = .gone }
+                push.opened = nil
+            }
+        }
+        if r?["push"] as? Bool == true, push.address == nil { await push.enable() }
     }
 
     private func answer(_ w: Waiting, _ ttl: UInt32?) async {

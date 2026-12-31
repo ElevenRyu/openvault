@@ -8,3 +8,6 @@
 # Xcode
 xcuserdata/
 *.xcuserstate
+
+# APNs signing keys
+*.p8

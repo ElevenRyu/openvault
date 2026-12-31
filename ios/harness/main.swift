@@ -1,6 +1,6 @@
 // Test only: drives the app's protocol code with software keys on a Mac.
 // Usage: harness '<pairing text>', then commands on stdin, one answer line each:
-//   pair | approve TTL | deny | lie NAME
+//   pair | push PROFILE_FILE | approve TTL | deny | lie NAME
 
 import CryptoKit
 import Foundation
@@ -29,6 +29,14 @@ func run(_ cmd: [String]) async throws -> String {
             ["op": "pair", "device": "Swift phone", "sign_pk": s.hex, "seal_pk": k.hex], pairing)
         guard r["ok"] as? Bool == true else { throw ProtocolError("\(r)") }
         return pairing.code(signKey: s, sealKey: k)
+    }
+    if cmd[0] == "push" {
+        let address = Wire.pushAddress(
+            token: Data([0xab, 0x01]), topic: "io.example.app",
+            profile: FileManager.default.contents(atPath: cmd[1]))
+        _ = try await next()
+        let r = try await Transport.call(["op": "pending", "push": address], pairing)
+        return r["ok"] as? Bool == true ? "ok" : "refused"
     }
     var text = try await next()
     if cmd[0] == "lie" {
