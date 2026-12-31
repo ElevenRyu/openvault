@@ -26,6 +26,11 @@ struct Mark: Shape {
 }
 
 #if os(iOS)
+enum Links {
+    static let project = URL(string: "https://github.com/ElevenRyu/openvault#readme")!
+    static let privacy = URL(string: "https://github.com/ElevenRyu/openvault/blob/main/PRIVACY.md")!
+}
+
 /// Actions sit at the bottom when everything fits. Otherwise they come after the
 /// content, so nobody reaches "Approve" without scrolling past every name.
 struct Page<Content: View, Actions: View>: View {

@@ -1,0 +1,93 @@
+// The request screen with made-up data, for anyone without a Mac to pair with.
+// Nothing is sent, read or stored: no network, no Keychain, no key.
+
+import LocalAuthentication
+import SwiftUI
+
+struct DemoView: View {
+    static let mac = "Demo Mac"
+    static let notice = "Demo with sample data. Nothing is sent or unlocked."
+
+    let exit: () -> Void
+    @State private var waiting = Self.requests()
+    @State private var current = 0
+    @State private var approved: Bool?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if waiting.indices.contains(current) {
+                    RequestView(
+                        waiting: waiting[current], mac: Self.mac,
+                        position: (current + 1, waiting.count), warning: Self.notice,
+                        next: { current = (current + 1) % waiting.count }, answer: answer
+                    )
+                    .id(waiting[current].id)
+                } else {
+                    finished
+                }
+            }
+            .navigationTitle("Demo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Exit", action: exit) }
+        }
+        .tint(.primary)
+    }
+
+    private var finished: some View {
+        Page {
+            Status(
+                title: approved == true ? "Approved" : "Denied",
+                detail: Self.notice
+            ) {
+                Image(systemName: approved == true ? "checkmark.circle" : "xmark.circle")
+                    .font(.system(size: 64, weight: .thin))
+                    .foregroundStyle(approved == true ? .green : .red)
+            }
+            .frame(maxHeight: .infinity)
+        } actions: {
+            Button("Show the demo again") {
+                waiting = Self.requests()
+                current = 0
+            }
+            .buttonStyle(PrimaryButton())
+            Button("Exit the demo", action: exit).buttonStyle(SecondaryButton())
+        }
+    }
+
+    private func answer(_ w: Waiting, _ ttl: UInt32?) async {
+        // Face ID or the passcode, as a real approval would ask. It guards
+        // nothing here, so a phone that has neither goes on.
+        let context = LAContext()
+        if ttl != nil, context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) {
+            let ok = try? await context.evaluatePolicy(
+                .deviceOwnerAuthentication, localizedReason: "Try an approval. Nothing is unlocked.")
+            if ok != true { return }
+        }
+        approved = ttl != nil
+        waiting.removeAll { $0.id == w.id }
+        current = 0
+    }
+
+    private static func requests() -> [Waiting] {
+        [
+            request("1", ["demo/github-token"], "~/projects/website", "npm run deploy"),
+            request(
+                "2", ["demo/database-url", "demo/payments-key"], "~/projects/shop",
+                "python migrate.py"),
+        ]
+    }
+
+    private static func request(
+        _ id: String, _ names: [String], _ project: String, _ process: String
+    ) -> Waiting {
+        let items = names.map {
+            RequestItem(name: $0, confirm: $0.hasSuffix("payments-key"), once: false, enc: "", ct: "")
+        }
+        let r = ApprovalRequest(
+            v: 1, id: id, vault: "demo", eph: "", items: items, defaultTtl: 900, maxTtl: 3600,
+            project: project, process: process,
+            expires: UInt64(Date().timeIntervalSince1970) + 599)
+        return Waiting(request: r, text: "", mac: "demo")
+    }
+}
