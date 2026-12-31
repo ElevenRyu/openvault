@@ -1156,7 +1156,7 @@ fn phone_enroll(
     if s.trim() != "yes" {
         let why = "pairing code not confirmed".to_string();
         audit::record(&v.home, "phone-enroll", &[], false, Some(why), "cli")?;
-        bail!("not paired");
+        bail!("not paired; if the app lists this Mac now, remove it there");
     }
     // Only the value key can make wraps, so this needs Touch ID.
     let vk = unlock::value_key(v, false)?;

@@ -50,11 +50,14 @@ struct Enrollment: Codable, Identifiable {
     /// What the Mac calls itself, and what the owner calls it here.
     var reported: String?
     var custom: String?
+    /// False until the Mac has answered under this pairing: only then is it known
+    /// that the code was confirmed there too. Nil for pairings of earlier versions.
+    var confirmed: Bool?
     /// The Keychain account. "mac" is the item of the versions that knew one Mac.
     var id = UUID().uuidString
 
     private enum CodingKeys: String, CodingKey {
-        case pairing, sign, seal, reported, custom
+        case pairing, sign, seal, reported, custom, confirmed
     }
 
     var name: String {

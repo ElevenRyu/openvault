@@ -72,7 +72,8 @@ struct PairView: View {
             VStack(alignment: .leading, spacing: 24) {
                 Mark().frame(width: 56, height: 56).padding(.top, 32).accessibilityHidden(true)
                 title("Compare with your Mac")
-                Text("Terminal must show the same code.").foregroundStyle(.secondary)
+                Text("Terminal must show the same code. Type yes there first.")
+                    .foregroundStyle(.secondary)
                 Text(code).font(.title2.monospaced().bold())
                     .lineLimit(1).minimumScaleFactor(0.4)
                     .accessibilityIdentifier("code")
@@ -85,9 +86,10 @@ struct PairView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } actions: {
-            Button("The codes are the same") {
+            Button("Terminal says it is paired") {
                 do {
                     var e = enrollment
+                    e.confirmed = false
                     if let old = replaced(by: e) {
                         e.id = old.id
                         e.custom = old.custom

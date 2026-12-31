@@ -277,6 +277,11 @@ struct RequestsView: View {
                 push.opened = nil
             }
         }
+        // Only a Mac that saved the pairing can answer under it.
+        if r != nil, var now = macs.first(where: { $0.id == mac.id }), now.confirmed == false {
+            now.confirmed = true
+            rename(now)
+        }
         // Only for a pairing made without a name. A Mac cannot rename itself later,
         // and so cannot start to look like another one of yours.
         if let said = Pairing.label(r?["name"] as? String),

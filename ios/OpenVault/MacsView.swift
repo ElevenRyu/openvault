@@ -30,12 +30,22 @@ struct MacsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(mac.name)
                                 Text(mac.pairing.host).font(.footnote).foregroundStyle(.secondary)
+                                if mac.confirmed == false {
+                                    Text("Has not answered yet")
+                                        .font(.footnote).foregroundStyle(.orange)
+                                }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
                 Button("Add a Mac", systemImage: "plus") { adding = true }
+                if macs.contains(where: { $0.confirmed == false }) {
+                    Text(
+                        "A new Mac counts once it answers, at its first request or “openvault phone push”. If Terminal said “not paired”, remove it here and pair again."
+                    )
+                    .font(.footnote).foregroundStyle(.secondary)
+                }
             }
             .navigationTitle("Macs")
             .navigationBarTitleDisplayMode(.inline)
