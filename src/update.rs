@@ -109,7 +109,10 @@ fn toolchain(account_home: &Path) -> Result<PathBuf> {
     let dirs = [
         account_home.join(".cargo/bin"),
         "/opt/homebrew/bin".into(),
+        // Homebrew's rustup is keg-only.
+        "/opt/homebrew/opt/rustup/bin".into(),
         "/usr/local/bin".into(),
+        "/usr/local/opt/rustup/bin".into(),
         "/usr/bin".into(),
     ];
     dirs.iter()

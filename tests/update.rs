@@ -226,7 +226,13 @@ fn only_one_update_or_sign_at_a_time() {
     let first = exclusive(d.path()).unwrap();
     assert!(exclusive(d.path()).is_err());
     drop(first);
-    exclusive(d.path()).unwrap();
+    // Tests running beside this one start programs, and a child holds a copy of
+    // every descriptor until it has started: the lock can outlive the drop a moment.
+    let freed = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        exclusive(d.path()).is_ok()
+    });
+    assert!(freed);
 }
 
 #[test]

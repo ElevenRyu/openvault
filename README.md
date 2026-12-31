@@ -320,7 +320,7 @@ fetches `main` over HTTPS from this repository, builds that exact commit on your
 with the committed `Cargo.lock`, checks that the new binary runs and reports the commit,
 and only then swaps it in. If anything fails, the installed version stays. It does
 nothing when you are already current. It uses `/usr/bin/git`, and `cargo` with `rustc`
-from `~/.cargo/bin`, Homebrew, `/usr/local/bin` or `/usr/bin` — not from your `PATH`. Your
+from `~/.cargo/bin`, Homebrew (its `rustup` too), `/usr/local/bin` or `/usr/bin` — not from your `PATH`. Your
 cargo configuration and environment are ignored and crates are downloaded afresh, so an
 update takes about a minute.
 
