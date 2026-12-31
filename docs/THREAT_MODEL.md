@@ -193,6 +193,20 @@ update. Protect `main` (2FA, required reviews and checks), and read the listed c
 before you answer. Code already running as you can replace the binary without
 `openvault update`, so the human gate only stops an agent from using this command.
 
+### A stable signature (`openvault sign`)
+
+macOS lets a program use openvault's Keychain items (the metadata key, the push
+notification key) without asking if it matches what the item remembers. For an ad hoc
+build that is the hash of its code, hence a password prompt after every build. After
+`openvault sign` it is the identifier `io.github.elevenryu.openvault` and your Apple team.
+
+**The price:** whoever can use your signing key can make a program that passes as openvault,
+and `codesign` usually does not ask. Code running as you could so read the metadata key
+(secret names and descriptions) and the push key without a prompt. It still cannot read a
+secret's value: that needs Touch ID, your passphrase or the phone. The hardened runtime
+keeps other code from being injected into the signed program. If names matter more to you
+than the prompts, do not sign.
+
 ## Grants (approve an item once, use it for a while)
 
 Approving a secret opens **that secret, in that project, for a limited time**.
@@ -276,7 +290,7 @@ a push is displayed as a request or can approve one.
 
 * *Key storage.* The `.p8` key is in the login Keychain, like the metadata key: openvault
   reads it without a prompt, other programs need your permission. macOS recognises the exact
-  binary, so it asks again after each update, and `ov` counts as another program. The agent
+  binary, so it asks again after each update (unless [signed](#a-stable-signature-openvault-sign)), and `ov` counts as another program. The agent
   therefore runs as `openvault` if that is installed next to `ov`, and `ov phone push` is
   refused. Importing replaces the item, so permissions given to
   an older one do not carry over. It is not a vault secret,

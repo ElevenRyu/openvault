@@ -17,6 +17,7 @@ pub mod policy;
 pub mod redact;
 pub mod run;
 pub mod session;
+pub mod sign;
 pub mod sync;
 pub mod unlock;
 pub mod update;
