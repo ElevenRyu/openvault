@@ -2,6 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- Only the encryption built into iOS (CryptoKit, Secure Enclave): exempt. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>OVSharedGroup</key>
 	<string>$(AppIdentifierPrefix)$(OPENVAULT_ID).shared</string>
 </dict>

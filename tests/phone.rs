@@ -1132,3 +1132,60 @@ fn the_push_address_follows_the_pairing() {
     let rm = e.cmd(false).args(["phone", "remove"]).status().unwrap();
     assert!(rm.success() && !file.exists());
 }
+
+/// Builds from the store are on Apple's production service, which gets its own key.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_production_key_serves_the_production_app_and_leaves_the_other_one() {
+    use p256::pkcs8::EncodePrivateKey;
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    apns::set_up(&e, &ph, &s);
+
+    let pem = p256::SecretKey::random(&mut OsRng)
+        .to_pkcs8_pem(Default::default())
+        .unwrap();
+    let file = e.root.join("Production.p8");
+    fs::write(&file, pem.as_bytes()).unwrap();
+    let key_id = |p: &apns::Push| {
+        let token = p.headers["authorization"].strip_prefix("bearer ").unwrap();
+        let head = unb64(token.split_once('.').unwrap().0);
+        serde_json::from_slice::<Value>(&head).unwrap()["kid"].clone()
+    };
+    let push_to = |env: &str, import: bool| {
+        let mut c = e.cmd(false);
+        c.env("OPENVAULT_TEST_APNS", &s.url).args(["phone", "push"]);
+        if import {
+            c.arg(&file)
+                .args(["--key-id", "PRD123DEFG", "--team-id", "DEF123GHIJ"])
+                .arg("--production");
+        }
+        let c = c.spawn().unwrap();
+        let mut address = apns::address(&"aa01".repeat(16));
+        address["env"] = env.into();
+        let message = json!({"op": "pending", "push": address});
+        let t = Instant::now();
+        while ph.try_call(&message).is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no contact");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (ok, _, err) = finish(c);
+        assert!(ok, "{err}");
+        key_id(&s.next())
+    };
+    assert_eq!(push_to("production", true), "PRD123DEFG");
+    assert_eq!(push_to("development", false), "ABC123DEFG");
+    assert_eq!(push_to("production", false), "PRD123DEFG");
+
+    let mut off = e.cmd(false);
+    off.env("OPENVAULT_TEST_APNS", &s.url);
+    assert!(off
+        .args(["phone", "push", "--off"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(!e.root.join(format!("v/test-apns-{}", ph.vault)).exists());
+    let production = format!("v/test-apns-{}.production", ph.vault);
+    assert!(!e.root.join(production).exists());
+}

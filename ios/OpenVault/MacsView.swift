@@ -40,6 +40,7 @@ struct MacsView: View {
                     }
                 }
                 Button("Add a Mac", systemImage: "plus") { adding = true }
+                Link("Privacy policy", destination: Links.privacy)
                 if macs.contains(where: { $0.confirmed == false }) {
                     Text(
                         "A new Mac counts once it answers, at its first request or “openvault phone push”. If Terminal said “not paired”, remove it here and pair again."

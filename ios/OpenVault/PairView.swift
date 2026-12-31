@@ -4,6 +4,8 @@ import SwiftUI
 struct PairView: View {
     /// The Macs that are paired already. Only the same address is replaced.
     let paired: [Enrollment]
+    /// Set on the first screen only: a look at the app without a Mac.
+    var demo: (() -> Void)? = nil
     let done: (Enrollment) -> Void
     var cancel: (() -> Void)? = nil
     @State private var scanning = false
@@ -40,6 +42,13 @@ struct PairView: View {
                     step(2, Text("In Terminal on your Mac, run"), code: "openvault phone enroll")
                     step(3, Text("Scan the code it shows."))
                 }
+                Text("OpenVault approves requests from the free openvault tool on your Mac.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                HStack(spacing: 16) {
+                    Link("Get openvault for Mac", destination: Links.project)
+                    Link("Privacy policy", destination: Links.privacy)
+                }
+                .font(.footnote.weight(.medium))
                 errorText
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -60,6 +69,10 @@ struct PairView: View {
                 Button("Scan the code", systemImage: "qrcode.viewfinder") { scanning = true }
                     .buttonStyle(PrimaryButton()).disabled(busy)
                 Button("Paste pairing text") { pasting = true }.buttonStyle(SecondaryButton())
+            }
+            if let demo {
+                Button("Try the demo", action: demo).buttonStyle(SecondaryButton())
+                    .accessibilityIdentifier("demo")
             }
             if let cancel {
                 Button("Cancel", action: cancel).buttonStyle(SecondaryButton())

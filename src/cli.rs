@@ -307,7 +307,11 @@ enum PhoneCmd {
         /// Your 10-character Apple developer team id.
         #[arg(long, requires = "key")]
         team_id: Option<String>,
-        /// Delete the key from this Mac and stop sending.
+        /// The key works with Apple's production service only (the app from
+        /// TestFlight or the App Store). Kept next to the other key.
+        #[arg(long, requires = "key")]
+        production: bool,
+        /// Delete the keys from this Mac and stop sending.
         #[arg(long, conflicts_with = "key")]
         off: bool,
     },
@@ -1141,6 +1145,7 @@ fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
             key,
             key_id,
             team_id,
+            production,
             ..
         } => {
             // What `ov` stores in the Keychain, `openvault` cannot read without asking.
@@ -1149,7 +1154,7 @@ fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
                 bail!("run `openvault phone push` instead of `ov phone push`");
             }
             if let (Some(k), Some(kid), Some(team)) = (key, key_id, team_id) {
-                apns::import_key(&v, &k, &kid, &team)?;
+                apns::import_key(&v, &k, &kid, &team, production)?;
                 eprintln!(
                     "openvault: the key is in this Mac's login Keychain; {} is not needed any more (Apple does not let you download it again)",
                     k.display()
