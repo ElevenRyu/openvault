@@ -210,7 +210,11 @@ only keeps an agent from getting there through openvault's own commands. Such co
 - put its own `age-plugin-se` on your `PATH`: it cannot unlock without you, but it sees
   the value key when you do;
 - edit the sources or the built binary under `~/.cache/openvault` during an update;
-- tamper with `~/.openvault`, for example swap in a vault whose passphrase it knows;
+- move `~/.openvault` aside for a moment, create a vault of its own there with a
+  passphrase it knows, pass the gate of `update` or `sign`, and put yours back. Your
+  having a vault does not prevent this; only a check that depends on no file would
+  (macOS LocalAuthentication, not implemented). It gains what the previous paragraph
+  says: the official `main`, or a certificate of the agent's choice;
 - inject a library (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`) into a build that is not
   signed with `openvault sign`, and so has no hardened runtime.
 
