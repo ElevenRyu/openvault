@@ -108,6 +108,10 @@ pub fn init(home: &Path, opts: &InitOptions) -> Result<InitResult> {
         );
     }
 
+    if home.join("keys/join.json").exists() {
+        bail!("this Mac is waiting to be added to another vault (`openvault mac join`); move {} aside to start a new one", home.display());
+    }
+
     util::create_private_dir(home)?;
     crate::platform::check_private(home, "vault directory")?;
     let keys = home.join("keys");
@@ -117,24 +121,15 @@ pub fn init(home: &Path, opts: &InitOptions) -> Result<InitResult> {
 
     let value = x25519::Identity::generate();
     let meta = MetaKeys::generate();
-    let recovery = x25519::Identity::generate();
-    let value_secret = value.to_string();
-
-    // Paper recovery key unlocks everything.
-    let bundle = vault::recovery_bundle(&value, &meta);
-    util::write_atomic(
-        &keys.join("recovery.age"),
-        &age::encrypt(&recovery.to_public(), bundle.as_bytes())?,
-    )?;
-    // Value key unlocks the metadata key (so one Touch ID covers both).
-    util::write_atomic(
-        &keys.join("meta.age"),
-        &age::encrypt(&value.to_public(), meta.serialize().as_bytes())?,
-    )?;
+    let recovery = write_recovery(&keys, &value, &meta)?;
+    write_meta_key(&keys, &value, &meta)?;
 
     match method.as_str() {
-        "se" => init_se(&keys, value_secret.expose_secret(), &opts.se_access_control)?,
-        _ => init_passphrase(&keys, value_secret.expose_secret())?,
+        "se" => {
+            se_keygen(&keys, &opts.se_access_control)?;
+            wrap_se(&keys, &value)?;
+        }
+        _ => wrap_passphrase(&keys, &new_passphrase()?, &value)?,
     }
 
     let cfg = Config {
@@ -145,22 +140,49 @@ pub fn init(home: &Path, opts: &InitOptions) -> Result<InitResult> {
         unlock: method.clone(),
         created: util::now_utc(),
         session_ttl: Some("15m".into()),
+        key_id: None,
+        sync: None,
     };
     let meta_cache = store_meta_cache(home, &cfg, &meta)?;
     util::write_atomic(
         &home.join(".gitignore"),
-        b"# local-only state; everything else is ciphertext and safe to sync\naudit.log\nkeys/meta.key\nphone/\n",
+        b"# local-only state (to share the vault, use `openvault sync on`, not git)\naudit.log\nkeys/meta.key\nphone/\nsync/\n",
     )?;
     util::write_atomic(&home.join("vault.json"), &serde_json::to_vec_pretty(&cfg)?)?;
 
     Ok(InitResult {
-        recovery_key: recovery.to_string(),
+        recovery_key: recovery,
         unlock: method,
         meta_cache,
     })
 }
 
-fn init_se(keys: &Path, value_secret: &str, access_control: &str) -> Result<()> {
+/// Seal everything to a new paper recovery key, and return that key.
+pub fn write_recovery(
+    keys: &Path,
+    value: &x25519::Identity,
+    meta: &MetaKeys,
+) -> Result<SecretString> {
+    let recovery = x25519::Identity::generate();
+    let bundle = vault::recovery_bundle(value, meta);
+    util::write_atomic(
+        &keys.join("recovery.age"),
+        &age::encrypt(&recovery.to_public(), bundle.as_bytes())?,
+    )?;
+    Ok(recovery.to_string())
+}
+
+/// The value key unlocks the metadata key (so one Touch ID covers both).
+pub fn write_meta_key(keys: &Path, value: &x25519::Identity, meta: &MetaKeys) -> Result<()> {
+    util::write_atomic(
+        &keys.join("meta.age"),
+        &age::encrypt(&value.to_public(), meta.serialize().as_bytes())?,
+    )?;
+    Ok(())
+}
+
+/// Create this Mac's Secure Enclave key (`se.identity`). Does not ask for Touch ID.
+pub fn se_keygen(keys: &Path, access_control: &str) -> Result<()> {
     let id_path = keys.join("se.identity");
     eprintln!("openvault: creating a Secure Enclave key (access control: {access_control})");
     let st = Command::new("age-plugin-se")
@@ -179,20 +201,43 @@ fn init_se(keys: &Path, value_secret: &str, access_control: &str) -> Result<()> 
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&id_path, fs::Permissions::from_mode(0o600))?;
     }
-    let text = fs::read_to_string(&id_path)?;
+    Ok(())
+}
+
+/// The public half of this Mac's Secure Enclave key.
+pub fn se_recipient(keys: &Path) -> Result<String> {
+    let text = fs::read_to_string(keys.join("se.identity"))?;
     let rcpt = text
         .lines()
         .find_map(|l| l.strip_prefix("# public key: "))
-        .context("age-plugin-se did not report a public key")?
-        .trim()
-        .to_string();
+        .context("keys/se.identity does not name its public key")?;
+    Ok(rcpt.trim().to_string())
+}
+
+/// Encrypt to a Mac's recipient: Secure Enclave, or plain X25519 (passphrase mode).
+pub fn encrypt_to(rcpt: &str, data: &[u8]) -> Result<Vec<u8>> {
+    if let Ok(r) = rcpt.parse::<x25519::Recipient>() {
+        return Ok(age::encrypt(&r, data)?);
+    }
     let rcpt: age::plugin::Recipient = rcpt
         .parse()
         .map_err(|e| anyhow::anyhow!("bad Secure Enclave recipient: {e}"))?;
+    // The name picks the program to run, so only ever this one.
+    if rcpt.plugin() != "se" {
+        bail!("unsupported kind of key: {}", rcpt.plugin());
+    }
     let plugin =
         age::plugin::RecipientPluginV1::new(rcpt.plugin(), std::slice::from_ref(&rcpt), &[], Ui)
             .map_err(|e| anyhow::anyhow!("cannot load age-plugin-se: {e:?}"))?;
-    let ct = age::encrypt(&plugin, value_secret.as_bytes())?;
+    Ok(age::encrypt(&plugin, data)?)
+}
+
+/// Seal the value key to this Mac's Secure Enclave. No Touch ID needed for that.
+pub fn wrap_se(keys: &Path, value: &x25519::Identity) -> Result<()> {
+    let ct = encrypt_to(
+        &se_recipient(keys)?,
+        value.to_string().expose_secret().as_bytes(),
+    )?;
     util::write_atomic(&keys.join("se.age"), &ct)?;
     Ok(())
 }
@@ -209,7 +254,8 @@ fn read_new_passphrase() -> Result<SecretString> {
     Ok(SecretString::from(a.to_string()))
 }
 
-fn init_passphrase(keys: &Path, value_secret: &str) -> Result<()> {
+/// Ask for (or take from the environment) a new vault passphrase.
+pub fn new_passphrase() -> Result<SecretString> {
     eprintln!(
         "openvault: WARNING: passphrase mode. Anyone who copies your vault files can try to\n\
          brute-force the passphrase offline; scrypt slows them down but cannot stop a weak\n\
@@ -219,7 +265,12 @@ fn init_passphrase(keys: &Path, value_secret: &str) -> Result<()> {
     if pass.expose_secret().chars().count() < MIN_PASSPHRASE {
         bail!("passphrase too short: use at least {MIN_PASSPHRASE} characters (5+ random words is better)");
     }
-    let mut r = age::scrypt::Recipient::new(pass);
+    Ok(pass)
+}
+
+/// Seal a key with a passphrase, into `passphrase.age`.
+pub fn wrap_passphrase(keys: &Path, pass: &SecretString, key: &x25519::Identity) -> Result<()> {
+    let mut r = age::scrypt::Recipient::new(pass.clone());
     // Test-only knob so the suite does not spend seconds per scrypt; never lower than 10.
     if let Some(n) = std::env::var("OPENVAULT_TEST_SCRYPT_LOG_N")
         .ok()
@@ -227,7 +278,7 @@ fn init_passphrase(keys: &Path, value_secret: &str) -> Result<()> {
     {
         r.set_work_factor(n.max(10));
     }
-    let ct = age::encrypt(&r, value_secret.as_bytes())?;
+    let ct = age::encrypt(&r, key.to_string().expose_secret().as_bytes())?;
     util::write_atomic(&keys.join("passphrase.age"), &ct)?;
     Ok(())
 }
@@ -242,12 +293,12 @@ fn meta_cache_mode() -> String {
     })
 }
 
-fn store_meta_cache(home: &Path, cfg: &Config, meta: &MetaKeys) -> Result<String> {
+pub fn store_meta_cache(home: &Path, cfg: &Config, meta: &MetaKeys) -> Result<String> {
     let mode = meta_cache_mode();
     match mode.as_str() {
         "none" => {}
         "file" => util::write_atomic(&home.join("keys/meta.key"), meta.serialize().as_bytes())?,
-        "keychain" => keychain_set(&cfg.id, &meta.serialize())?,
+        "keychain" => keychain_set(cfg.cache_id(), &meta.serialize())?,
         other => bail!("unknown OPENVAULT_META_CACHE {other:?} (keychain|file|none)"),
     }
     Ok(mode)
@@ -312,7 +363,7 @@ pub fn meta_keys(v: &Vault) -> Result<MetaKeys> {
             None => meta_from_value(v, &vk),
         };
     }
-    if let Some(s) = keychain_get(&v.cfg.id) {
+    if let Some(s) = keychain_get(v.cfg.cache_id()) {
         return MetaKeys::parse(&s);
     }
     let file = v.keys_dir().join("meta.key");
@@ -335,11 +386,32 @@ pub fn value_key(v: &Vault, require_interactive: bool) -> Result<ValueKey> {
             });
         }
     }
-    match v.cfg.unlock.as_str() {
-        "se" => unlock_se(v),
-        "passphrase" => unlock_passphrase(v, require_interactive),
+    let vk = match v.cfg.unlock.as_str() {
+        "se" => ValueKey {
+            identity: parse_key(&open_se(
+                &v.keys_dir(),
+                &fs::read(v.keys_dir().join("se.age"))?,
+            )?)?,
+            auth: Auth::Interactive,
+        },
+        "passphrase" => {
+            let (pass, auth) = passphrase(require_interactive)?;
+            let identity = open_passphrase(&v.keys_dir(), pass)?;
+            ValueKey { identity, auth }
+        }
         other => bail!("unknown unlock method {other:?} in vault.json"),
+    };
+    if vk.identity.to_public().to_string() != v.cfg.value_recipient {
+        bail!("vault.json does not belong to this vault's key: someone changed what new secrets are encrypted to. Do not add secrets; restore vault.json from a backup");
     }
+    Ok(vk)
+}
+
+fn parse_key(s: &[u8]) -> Result<x25519::Identity> {
+    std::str::from_utf8(s)?
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("corrupt value key"))
 }
 
 fn no_prompt_guard() -> Result<()> {
@@ -349,9 +421,10 @@ fn no_prompt_guard() -> Result<()> {
     Ok(())
 }
 
-fn unlock_se(v: &Vault) -> Result<ValueKey> {
+/// Decrypt something sealed to this Mac's Secure Enclave key (Touch ID).
+pub fn open_se(keys: &Path, ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     no_prompt_guard()?;
-    let id_text = Zeroizing::new(fs::read_to_string(v.keys_dir().join("se.identity"))?);
+    let id_text = Zeroizing::new(fs::read_to_string(keys.join("se.identity"))?);
     let line = id_text
         .lines()
         .find(|l| l.starts_with("AGE-PLUGIN-SE-"))
@@ -367,22 +440,13 @@ fn unlock_se(v: &Vault) -> Result<ValueKey> {
                  or set {ENV_IDENTITY} to your recovery key"
             )
             })?;
-    let ct = fs::read(v.keys_dir().join("se.age"))?;
-    let pt = Zeroizing::new(
-        age::decrypt(&plugin, &ct).context("Secure Enclave unlock failed or was cancelled")?,
-    );
-    let identity = std::str::from_utf8(&pt)?
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("corrupt value key"))?;
-    Ok(ValueKey {
-        identity,
-        auth: Auth::Interactive,
-    })
+    Ok(Zeroizing::new(age::decrypt(&plugin, ct).context(
+        "Secure Enclave unlock failed or was cancelled",
+    )?))
 }
 
-fn unlock_passphrase(v: &Vault, require_interactive: bool) -> Result<ValueKey> {
-    let (pass, auth) = match std::env::var(ENV_PASSPHRASE) {
+pub fn passphrase(require_interactive: bool) -> Result<(SecretString, Auth)> {
+    Ok(match std::env::var(ENV_PASSPHRASE) {
         Ok(p) if !require_interactive => (SecretString::from(p), Auth::Environment),
         _ => {
             no_prompt_guard()?;
@@ -391,15 +455,15 @@ fn unlock_passphrase(v: &Vault, require_interactive: bool) -> Result<ValueKey> {
                 .context("a passphrase is required (no terminal available?)")?;
             (SecretString::from(p), Auth::Interactive)
         }
-    };
-    let ct = fs::read(v.keys_dir().join("passphrase.age"))?;
+    })
+}
+
+/// The key sealed in `passphrase.age`.
+pub fn open_passphrase(keys: &Path, pass: SecretString) -> Result<x25519::Identity> {
+    let ct = fs::read(keys.join("passphrase.age"))?;
     let pt = Zeroizing::new(
         age::decrypt(&age::scrypt::Identity::new(pass), &ct)
             .map_err(|_| anyhow::anyhow!("wrong passphrase"))?,
     );
-    let identity = std::str::from_utf8(&pt)?
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("corrupt value key"))?;
-    Ok(ValueKey { identity, auth })
+    parse_key(&pt)
 }

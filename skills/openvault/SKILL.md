@@ -29,8 +29,10 @@ must not try to.
    "nobody approved it in time", ask before trying again. If it says "a fresh Touch ID
    … is required" or "new or changed since the last Touch ID", the user has to unlock
    once at the Mac. Never try to obtain a key or talk to the session socket yourself.
-7. Never run `openvault unlock`, `lock`, `init` or `phone …` on the user's behalf
-   unless they ask.
+7. Never run `openvault unlock`, `lock`, `init`, `phone …`, `sync …` or `mac …` on the
+   user's behalf unless they ask. Never ask for or enter a join code.
+8. The vault may be shared between the user's Macs. Warnings such as "still downloading",
+   "not synced" or "changed on two Macs" do not stop a command; tell the user about them.
 
 ## Discover
 

@@ -11,6 +11,7 @@
 //!   v/<id>.age        one secret value per file, encrypted to the value key
 //!   m/<id>.age        its metadata (name, env var, description, tags, scope), encrypted to the metadata key
 //!   imports/<batch>.age undo records, encrypted to the metadata key
+//!   sync/             only when synced with other Macs, see sync.rs
 //!   audit.log         hash-chained read log (local only, never values)
 //! ```
 //!
@@ -31,6 +32,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::names;
 use crate::platform::{self, SecretBuf};
+use crate::sync::{self, SyncConfig};
 use crate::util;
 
 const VALUE_MAGIC: &str = "openvault-value-v1";
@@ -47,8 +49,11 @@ pub fn home_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".openvault"))
 }
 
+/// `vault.json`. Trusted, because it is local: it decides what new secrets are
+/// encrypted to. It never comes from a synced folder.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
+    /// 1, or 2 once the vault is synced (older versions must not write to it).
     pub version: u32,
     pub id: String,
     pub value_recipient: String,
@@ -59,6 +64,17 @@ pub struct Config {
     /// How long one Touch ID unlocks values for, e.g. "15m" ("0" disables sessions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ttl: Option<String>,
+    /// Keychain account of the metadata key, once the keys were changed (default: `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncConfig>,
+}
+
+impl Config {
+    pub fn cache_id(&self) -> &str {
+        self.key_id.as_deref().unwrap_or(&self.id)
+    }
 }
 
 /// Searchable metadata. Encrypted at rest with the metadata key; never holds a value.
@@ -137,6 +153,20 @@ impl MetaKeys {
         mac.update(b"openvault-name-v1\0");
         mac.update(name.as_bytes());
         util::hex(&mac.finalize().into_bytes()[..16])
+    }
+
+    /// HMAC under the name key, which only this vault's Macs know.
+    pub fn tag(&self, label: &str, data: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.name_key).expect("hmac key");
+        mac.update(label.as_bytes());
+        mac.update(b"\0");
+        mac.update(data);
+        mac.finalize().into_bytes().into()
+    }
+
+    /// A separate key for another purpose.
+    pub fn derive(&self, label: &str) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.tag(label, b""))
     }
 
     pub fn serialize(&self) -> Zeroizing<String> {
@@ -265,11 +295,16 @@ impl Vault {
         }
         platform::check_private(home, "vault directory")?;
         platform::check_private(&home.join("keys"), "key directory")?;
+        platform::check_private(&home.join("sync"), "sync directory")?;
         let cfg: Config = serde_json::from_slice(&fs::read(&cfg_path)?)
             .with_context(|| format!("corrupt {}", cfg_path.display()))?;
-        if cfg.version != 1 {
+        if !matches!(cfg.version, 1 | 2) {
             bail!("unsupported vault version {}", cfg.version);
         }
+        Self::from_config(home, cfg)
+    }
+
+    pub fn from_config(home: &Path, cfg: Config) -> Result<Self> {
         let value_rcpt = cfg
             .value_recipient
             .parse()
@@ -325,11 +360,23 @@ impl Vault {
         Ok(age::encrypt(&self.meta_rcpt, &buf)?)
     }
 
+    /// Both ciphertexts (value, metadata) of a secret.
+    pub fn encrypt(&self, meta: &Meta, value: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            self.encrypt_value(&meta.name, value)?,
+            self.encrypt_meta(meta)?,
+        ))
+    }
+
     /// Store a value and its metadata.
     pub fn put(&self, mk: &MetaKeys, meta: &Meta, value: &[u8]) -> Result<()> {
         names::validate(&meta.name)?;
         let id = mk.file_id(&meta.name);
         let ct = self.encrypt_value(&meta.name, value)?;
+        if self.cfg.sync.is_some() {
+            return sync::change(self, mk, &id, Some((ct, self.encrypt_meta(meta)?)))
+                .with_context(|| format!("{} was not changed", meta.name));
+        }
         util::write_atomic(&self.value_path(&id), &ct)?;
         self.put_meta(mk, meta)
     }
@@ -337,7 +384,13 @@ impl Vault {
     pub fn put_meta(&self, mk: &MetaKeys, meta: &Meta) -> Result<()> {
         names::validate(&meta.name)?;
         let id = mk.file_id(&meta.name);
-        util::write_atomic(&self.meta_path(&id), &self.encrypt_meta(meta)?)?;
+        let ct = self.encrypt_meta(meta)?;
+        if self.cfg.sync.is_some() {
+            let value = fs::read(self.value_path(&id))?;
+            return sync::change(self, mk, &id, Some((value, ct)))
+                .with_context(|| format!("{} was not changed", meta.name));
+        }
+        util::write_atomic(&self.meta_path(&id), &ct)?;
         Ok(())
     }
 
@@ -437,7 +490,12 @@ impl Vault {
     ) -> Result<SecretBuf> {
         let path = self.value_path(&mk.file_id(name));
         let ct = fs::read(&path).with_context(|| format!("no secret named {name}"))?;
-        let mut pt = age::decrypt(id, &ct).with_context(|| format!("cannot decrypt {name}"))?;
+        Self::open_value(id, &ct, name)
+    }
+
+    /// Decrypt a value ciphertext that did not (yet) come from v/.
+    pub fn open_value(id: &impl age::Identity, ct: &[u8], name: &str) -> Result<SecretBuf> {
+        let mut pt = age::decrypt(id, ct).with_context(|| format!("cannot decrypt {name}"))?;
         let res = parse_value(&pt, name);
         let out = res.map(|v| SecretBuf::new(v.to_vec()));
         pt.zeroize();
@@ -473,6 +531,35 @@ impl Vault {
         let v = self.value_path(&id);
         let m = self.meta_path(&id);
         let existed = v.exists() || m.exists();
+        if existed && self.cfg.sync.is_some() {
+            sync::change(self, mk, &id, None).with_context(|| format!("{name} was not removed"))?;
+            return Ok(true);
+        }
+        self.write_raw(&id, None)?;
+        Ok(existed)
+    }
+
+    /// The secret's name according to its metadata, if that really belongs to `id`.
+    pub fn name_of(&self, mk: &MetaKeys, id: &str) -> Option<String> {
+        let m = self.decrypt_meta_file(mk, &self.meta_path(id)).ok()?;
+        (mk.file_id(&m.name) == id).then_some(m.name)
+    }
+
+    pub fn read_raw(&self, id: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            fs::read(self.value_path(id))?,
+            fs::read(self.meta_path(id))?,
+        ))
+    }
+
+    /// Put ciphertexts (value, meta) in place, or delete both files.
+    pub fn write_raw(&self, id: &str, data: Option<(&[u8], &[u8])>) -> Result<()> {
+        let (v, m) = (self.value_path(id), self.meta_path(id));
+        if let Some((value, meta)) = data {
+            util::write_atomic(&v, value)?;
+            util::write_atomic(&m, meta)?;
+            return Ok(());
+        }
         for p in [v, m] {
             match fs::remove_file(&p) {
                 Ok(()) => {}
@@ -480,7 +567,7 @@ impl Vault {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(existed)
+        Ok(())
     }
 
     /// Raw ciphertexts (value, meta) for undo backups.
@@ -494,9 +581,11 @@ impl Vault {
 
     pub fn restore_raw(&self, mk: &MetaKeys, name: &str, value: &[u8], meta: &[u8]) -> Result<()> {
         let id = mk.file_id(name);
-        util::write_atomic(&self.value_path(&id), value)?;
-        util::write_atomic(&self.meta_path(&id), meta)?;
-        Ok(())
+        if self.cfg.sync.is_some() {
+            return sync::change(self, mk, &id, Some((value.to_vec(), meta.to_vec())))
+                .with_context(|| format!("{name} was not changed"));
+        }
+        self.write_raw(&id, Some((value, meta)))
     }
 
     pub fn value_ciphertext_hash(&self, mk: &MetaKeys, name: &str) -> Option<String> {

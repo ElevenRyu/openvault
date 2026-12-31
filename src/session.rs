@@ -124,7 +124,9 @@ struct Conn(BufReader<UnixStream>);
 
 impl Conn {
     fn read(&mut self, timeout: Duration) -> Result<Value> {
-        self.0.get_ref().set_read_timeout(Some(timeout))?;
+        // macOS refuses this (EINVAL) once the agent has answered and hung up; the
+        // answer is then already there to read.
+        let _ = self.0.get_ref().set_read_timeout(Some(timeout));
         let mut resp = Zeroizing::new(String::new());
         (&mut self.0)
             .take(16 * 1024 * 1024)
@@ -1110,7 +1112,10 @@ fn request(
         }
         let st = a.state();
         for (meta, confirm) in checked {
-            match st.find(&meta.name, &project).filter(|_| !confirm) {
+            // A grant for a value that was replaced since (here or on another Mac)
+            // is worth nothing: ask again.
+            let live = |g: &&Grant| !confirm && a.check_key(&meta.name, &g.key).is_ok();
+            match st.find(&meta.name, &project).filter(live) {
                 Some(g) => {
                     have.insert(meta.name, copy(&g.key));
                 }
