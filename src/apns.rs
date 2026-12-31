@@ -45,11 +45,15 @@ fn test_server() -> Option<String> {
 
 // ---------------------------------------------------------------- Keychain
 
-/// Two items per vault: the signing key, and the current provider token.
+/// Per vault: a signing key and its current provider token, and optionally a
+/// second pair for production only (`phone push --production`). Apple limits a key
+/// for one app to one of its two push services.
 #[derive(Clone, Copy)]
+// Only the Keychain reads which one, and that is macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Slot {
-    Key,
-    Token,
+    Key { production: bool },
+    Token { production: bool },
 }
 
 #[cfg(target_os = "macos")]
@@ -61,10 +65,12 @@ mod keychain {
     const NOT_FOUND: i32 = -25300; // errSecItemNotFound
 
     fn account(v: &Vault, s: Slot) -> String {
-        match s {
-            Slot::Key => v.cfg.id.clone(),
-            Slot::Token => format!("{}.token", v.cfg.id),
-        }
+        let (production, suffix) = match s {
+            Slot::Key { production } => (production, ""),
+            Slot::Token { production } => (production, ".token"),
+        };
+        let env = if production { ".production" } else { "" };
+        format!("{}{env}{suffix}", v.cfg.id)
     }
 
     fn test_file(v: &Vault, s: Slot) -> Option<PathBuf> {
@@ -146,7 +152,13 @@ fn parse_key(pem: &str, key_id: &str, team_id: &str) -> Result<Zeroizing<String>
     )))
 }
 
-pub fn import_key(v: &Vault, file: &Path, key_id: &str, team_id: &str) -> Result<()> {
+pub fn import_key(
+    v: &Vault,
+    file: &Path,
+    key_id: &str,
+    team_id: &str,
+    production: bool,
+) -> Result<()> {
     let mut pem = Zeroizing::new(String::with_capacity(16 * 1024));
     fs::File::open(file)
         .and_then(|f| f.take(16 * 1024).read_to_string(&mut pem))
@@ -154,24 +166,40 @@ pub fn import_key(v: &Vault, file: &Path, key_id: &str, team_id: &str) -> Result
     let key = parse_key(&pem, key_id, team_id)?;
     // A person is here, so replace the item: updating would keep the old one's access
     // list, whoever made it. A new item trusts only this program.
-    keychain::delete(v, Slot::Key)?;
-    keychain::set(v, Slot::Key, &key)?;
-    drop_token(v)
+    keychain::delete(v, Slot::Key { production })?;
+    keychain::set(v, Slot::Key { production }, &key)?;
+    drop_token(v, production)
 }
 
 /// Make the cached token unusable without deleting it, which an agent of a newer
 /// build could not do quietly.
-fn drop_token(v: &Vault) -> Result<()> {
-    keychain::set(v, Slot::Token, "")
+fn drop_token(v: &Vault, production: bool) -> Result<()> {
+    keychain::set(v, Slot::Token { production }, "")
 }
 
 pub fn has_key(v: &Vault) -> Result<bool> {
-    Ok(keychain::get(v, Slot::Key)?.is_some())
+    Ok(keychain::get(v, Slot::Key { production: false })?.is_some()
+        || keychain::get(v, Slot::Key { production: true })?.is_some())
 }
 
 pub fn forget_key(v: &Vault) -> Result<()> {
-    keychain::delete(v, Slot::Key)?;
-    keychain::delete(v, Slot::Token)
+    for production in [false, true] {
+        keychain::delete(v, Slot::Key { production })?;
+        keychain::delete(v, Slot::Token { production })?;
+    }
+    Ok(())
+}
+
+/// The key for the push service the app is on, and whether it is the
+/// production-only one. The other key serves development, and production too
+/// while there is no production-only key.
+fn key_for(v: &Vault, env: &str) -> Result<Option<(Zeroizing<String>, bool)>> {
+    if env == "production" {
+        if let Some(k) = keychain::get(v, Slot::Key { production: true })? {
+            return Ok(Some((k, true)));
+        }
+    }
+    Ok(keychain::get(v, Slot::Key { production: false })?.map(|k| (k, false)))
 }
 
 #[cfg(target_os = "macos")]
@@ -203,10 +231,10 @@ fn make_token(key: &str, now: u64) -> Result<Zeroizing<String>> {
 
 /// A fresh or still valid token. The agent is short-lived, so the token is kept in
 /// the Keychain next to the key: Apple rejects providers that renew it too often.
-fn provider_token(v: &Vault, key: &str) -> Result<Zeroizing<String>> {
+fn provider_token(v: &Vault, key: &str, production: bool) -> Result<Zeroizing<String>> {
     let now = util::unix_now();
     // One that cannot be read (say, the owner refused) is replaced.
-    if let Some(s) = keychain::get(v, Slot::Token).unwrap_or_default() {
+    if let Some(s) = keychain::get(v, Slot::Token { production }).unwrap_or_default() {
         if let Some((iat, t)) = s.split_once('\n') {
             let age = iat.parse().ok().and_then(|i| now.checked_sub(i));
             if age.is_some_and(|a| a < TOKEN_AGE) {
@@ -216,7 +244,7 @@ fn provider_token(v: &Vault, key: &str) -> Result<Zeroizing<String>> {
     }
     let t = make_token(key, now)?;
     let entry = Zeroizing::new(format!("{now}\n{}", *t));
-    keychain::set(v, Slot::Token, &entry)?;
+    keychain::set(v, Slot::Token { production }, &entry)?;
     Ok(t)
 }
 
@@ -294,20 +322,31 @@ pub fn wake(v: &Vault, phone: &str, tag: &str, id: &str, until: u64) -> Result<(
     let Some(a) = address(v, phone) else {
         return Ok(());
     };
-    let Some(key) = keychain::get(v, Slot::Key)? else {
+    let Some(key) = key_for(v, &a.env)? else {
+        if has_key(v)? {
+            bail!(
+                "there is no APNs key on this Mac for the app's {} build",
+                a.env
+            );
+        }
         return Ok(());
     };
     let mut p = payload("Your Mac is waiting for your approval.", tag);
     p["id"] = json!(id);
-    send(v, &key, a, &p, until)
+    send(v, key, a, &p, until)
 }
 
 /// A notification that says it is only a test.
 pub fn test(v: &Vault, phone: &str, tag: &str) -> Result<()> {
     let a = address(v, phone).context("the phone is not connected")?;
-    let key = keychain::get(v, Slot::Key)?.context("there is no APNs key on this Mac")?;
+    let key = key_for(v, &a.env)?.with_context(|| {
+        format!(
+            "there is no APNs key on this Mac for the app's {} build",
+            a.env
+        )
+    })?;
     let p = payload("Notifications from your Mac work.", tag);
-    send(v, &key, a, &p, util::unix_now() + 300)
+    send(v, key, a, &p, util::unix_now() + 300)
 }
 
 /// All that Apple ever sees: a fixed text and which pairing rang. `mutable-content`
@@ -317,13 +356,19 @@ fn payload(body: &str, tag: &str) -> Value {
         "mutable-content": 1}, "mac": tag})
 }
 
-fn send(v: &Vault, key: &str, a: Address, payload: &Value, until: u64) -> Result<()> {
-    let token = provider_token(v, key)?;
+fn send(
+    v: &Vault,
+    (key, production): (Zeroizing<String>, bool),
+    a: Address,
+    payload: &Value,
+    until: u64,
+) -> Result<()> {
+    let token = provider_token(v, &key, production)?;
     let (status, reason) = post(&a, &token, payload, until)?;
     match status {
         200 => return Ok(()),
         // The token itself is the problem: make a new one next time.
-        403 => drop_token(v)?,
+        403 => drop_token(v, production)?,
         // The app is gone from the phone, or has a new address that it will send
         // when it is opened.
         410 if address(v, &a.phone).as_ref() == Some(&a) => {

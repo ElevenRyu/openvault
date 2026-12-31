@@ -174,8 +174,13 @@ belong to the same team. Once:
    This puts the key into the login Keychain without showing it, connects the phone and
    sends a test notification. Then move the file to a safe place or delete it.
 
+An app from TestFlight or the App Store is on Apple's production service. For that, create a
+second key with environment **Production** and import it with `--production`; the first one
+stays in use for builds from Xcode. Push only works for an app signed by your own team, so
+the App Store build of OpenVault cannot be rung with a key of yours.
+
 `openvault phone push` alone connects and tests again (after pairing another phone, say);
-`openvault phone push --off` deletes the key from this Mac. While
+`openvault phone push --off` deletes the keys from this Mac. While
 `openvault phone push` waits for the phone (2 minutes at most), new requests do not reach the
 phone; they do when it ends. A push that fails never holds up an approval; the reason is in
 `openvault audit`.

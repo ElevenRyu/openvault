@@ -5,18 +5,24 @@ import UserNotifications
 struct OpenVaultApp: App {
     @UIApplicationDelegateAdaptor private var delegate: AppDelegate
     @State private var macs = Enrollment.loadAll()
+    // `-demo` starts in the demo, for screenshots in the Simulator.
+    @State private var demo = ProcessInfo.processInfo.arguments.contains("-demo")
 
     var body: some Scene {
         WindowGroup {
             NavigationStack {
                 if macs.isEmpty {
-                    PairView(paired: macs) { add($0) }
+                    PairView(paired: macs, demo: { demo = true }) { add($0) }
                 } else {
                     RequestsView(
                         macs: macs, add: add, rename: rename, answeredBy: answeredBy, remove: remove)
                 }
             }
             .tint(.primary)
+            // Never on a paired phone: it would hide real requests.
+            .fullScreenCover(isPresented: .constant(demo && macs.isEmpty)) {
+                DemoView { demo = false }
+            }
             // For the notification extension, also after an update from one Mac.
             .task { macs.forEach(share) }
         }
