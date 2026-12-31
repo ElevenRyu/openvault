@@ -21,6 +21,7 @@ use crate::platform::{self, SecretBuf};
 use crate::policy;
 use crate::run::{self, Request};
 use crate::session;
+use crate::sign;
 use crate::sync;
 use crate::unlock::{self, Auth};
 use crate::update;
@@ -208,6 +209,12 @@ enum Cmd {
         /// Only show the installed and the latest commit.
         #[arg(long)]
         check: bool,
+    },
+    /// macOS: sign openvault with your Apple certificate, so that the Keychain does
+    /// not ask again after every build. Once; `update` keeps using it.
+    Sign {
+        /// Name or hash from `security find-identity -v -p codesigning`.
+        identity: String,
     },
     /// Internal: the session agent process.
     #[command(name = "__agent", hide = true)]
@@ -417,11 +424,36 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             Ok(0)
         }
         Cmd::Update { check } => cmd_update(check),
+        Cmd::Sign { identity } => cmd_sign(&identity),
         Cmd::Mcp => {
             mcp::serve()?;
             Ok(0)
         }
     }
+}
+
+/// Re-sign the installed programs. The copy is swapped in like an update.
+fn cmd_sign(identity: &str) -> Result<i32> {
+    if !cfg!(target_os = "macos") {
+        bail!("`openvault sign` is only needed on macOS");
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    let work = update::Workspace::new(&Path::new(&home).join(".cache/openvault"))?;
+    let copy = work.dir.join("openvault");
+    std::fs::copy(&exe, &copy).context("could not copy openvault")?;
+    let s = sign::sign(&copy, identity)?;
+    // The agent of the old signature goes away.
+    let vault_dir = vault::home_dir()?;
+    if vault_dir.join("vault.json").exists() {
+        session::lock(&Vault::open()?)?;
+    }
+    update::install(&copy, &exe)?;
+    eprintln!(
+        "openvault: signed by {} (team {}). macOS asks once more for each Keychain item: choose Always Allow.",
+        s.authority, s.team
+    );
+    Ok(0)
 }
 
 fn cmd_update(check: bool) -> Result<i32> {
@@ -475,6 +507,9 @@ fn cmd_update(check: bool) -> Result<i32> {
 
     let built = update::build(&source, &work, &fetched)
         .context("not updated; the installed version is unchanged")?;
+    if cfg!(target_os = "macos") {
+        keep_signature(&exe, &built).context("not updated; the installed version is unchanged")?;
+    }
     // The old session agent only serves the old binary.
     if let Some(v) = &v {
         session::lock(v)?;
@@ -513,6 +548,19 @@ fn cmd_update(check: bool) -> Result<i32> {
         "openvault: restart running agent sessions; their MCP servers are still the old version."
     );
     Ok(0)
+}
+
+/// Sign a new build like the installed one, so the Keychain keeps knowing it.
+fn keep_signature(installed: &Path, built: &Path) -> Result<()> {
+    let Some(old) = sign::signature(installed)? else {
+        eprintln!("openvault: this build is not signed, so macOS will ask again after the update; see `openvault sign --help`");
+        return Ok(());
+    };
+    let new = sign::sign(built, &sign::identity(&old.authority)?)?;
+    if new.team != old.team {
+        bail!("the signing identity now belongs to another team");
+    }
+    Ok(())
 }
 
 fn cmd_init(

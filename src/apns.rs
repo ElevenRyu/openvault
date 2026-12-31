@@ -85,13 +85,13 @@ mod keychain {
         }
     }
 
+    /// Creates the item or updates it in place. In place, because only the very
+    /// build that made an item may delete it without macOS asking; any build with
+    /// the same signature may rewrite it.
     pub fn set(v: &Vault, s: Slot, data: &str) -> Result<()> {
         if let Some(p) = test_file(v, s) {
             return Ok(util::write_atomic(&p, data.as_bytes())?);
         }
-        // Updating would keep the old item's access list, whoever made it. A new item
-        // trusts only this program.
-        delete(v, s)?;
         kc::set_generic_password(SERVICE, &account(v, s), data.as_bytes())
             .context("cannot write to the login Keychain")
     }
@@ -152,8 +152,17 @@ pub fn import_key(v: &Vault, file: &Path, key_id: &str, team_id: &str) -> Result
         .and_then(|f| f.take(16 * 1024).read_to_string(&mut pem))
         .with_context(|| format!("cannot read {}", file.display()))?;
     let key = parse_key(&pem, key_id, team_id)?;
+    // A person is here, so replace the item: updating would keep the old one's access
+    // list, whoever made it. A new item trusts only this program.
+    keychain::delete(v, Slot::Key)?;
     keychain::set(v, Slot::Key, &key)?;
-    keychain::delete(v, Slot::Token)
+    drop_token(v)
+}
+
+/// Make the cached token unusable without deleting it, which an agent of a newer
+/// build could not do quietly.
+fn drop_token(v: &Vault) -> Result<()> {
+    keychain::set(v, Slot::Token, "")
 }
 
 pub fn has_key(v: &Vault) -> Result<bool> {
@@ -314,7 +323,7 @@ fn send(v: &Vault, key: &str, a: Address, payload: &Value, until: u64) -> Result
     match status {
         200 => return Ok(()),
         // The token itself is the problem: make a new one next time.
-        403 => keychain::delete(v, Slot::Token)?,
+        403 => drop_token(v)?,
         // The app is gone from the phone, or has a new address that it will send
         // when it is opened.
         410 if address(v, &a.phone).as_ref() == Some(&a) => {

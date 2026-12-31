@@ -319,17 +319,29 @@ nothing when you are already current. It needs `git` and `cargo` on your `PATH`.
 Only a person can do it: it refuses to run without a terminal (so agents and the MCP
 server can't), and asks for Touch ID or your passphrase.
 
-After an update:
+### Stop the Keychain password prompts
 
-1. macOS asks once whether the new build may use the Keychain item `openvault.meta`
-   (`update` triggers the question while you are there). Enter your login password and
-   choose **Always Allow**. This happens after every update: the build is ad-hoc signed,
-   so macOS treats each one as a new program. The Secure Enclave key is not affected.
-2. If you use push notifications: run `openvault phone push` and answer the same way for
-   `openvault.apns` (it may ask twice: the key, and the token made from it). Until then
-   approvals work, but the first push makes macOS ask, and none is sent before you answer.
-3. Restart agent sessions that were already running; their MCP servers are still the
-   old version.
+A build made on your Mac is signed ad hoc, so macOS takes every new one for a new program
+and asks for your login password again (**Always Allow**). Signing openvault with a
+certificate that Apple issued ends that. A free Apple account is enough: Xcode → *Settings* →
+*Accounts* → *Manage Certificates* → *Apple Development*. Then, once on each Mac:
+
+```sh
+security find-identity -v -p codesigning          # lists your certificates
+openvault sign "Apple Development: …"             # the one you pick
+openvault ls                                      # Always Allow, one last time
+openvault phone push                              # only with push notifications: the same
+```
+
+`openvault update` signs every new build with the same certificate and installs nothing if
+that fails. A certificate name need not say which team it belongs to, so openvault never
+picks one itself. After `cargo install` by hand, run `openvault sign` again (no prompt
+follows). What this trades away:
+[threat model](docs/THREAT_MODEL.md#a-stable-signature-openvault-sign).
+
+After an update, restart agent sessions that were already running; their MCP servers are
+still the old version. Without `openvault sign`, macOS also asks after each update for the
+Keychain items `openvault.meta` and, with push notifications, `openvault.apns`.
 
 **Once, if your version has no `update` command** (`openvault update` says
 "unrecognized subcommand"), run this, then `openvault lock` and `openvault ls`, and
