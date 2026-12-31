@@ -49,6 +49,8 @@ fn test_server() -> Option<String> {
 /// second pair for production only (`phone push --production`). Apple limits a key
 /// for one app to one of its two push services.
 #[derive(Clone, Copy)]
+// Only the Keychain reads which one, and that is macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Slot {
     Key { production: bool },
     Token { production: bool },
