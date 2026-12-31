@@ -258,9 +258,20 @@ fn ensure_agent(v: &Vault, mk: &MetaKeys) -> Result<Client> {
     bail!("the session agent does not answer")
 }
 
+/// The agent is always `openvault`, also when `ov` starts it: the Keychain tells the
+/// two apart and would ask again for the APNs key.
+fn agent_exe(me: PathBuf) -> PathBuf {
+    let me = me.canonicalize().unwrap_or(me);
+    let main = me.with_file_name("openvault");
+    if me.ends_with("ov") && main.is_file() {
+        main
+    } else {
+        me
+    }
+}
+
 fn spawn_agent(v: &Vault, mk: &MetaKeys) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(agent_exe(std::env::current_exe()?));
     // The agent gets a minimal environment: nothing secret, and no agent markers
     // from whoever started it (its audit entries describe the *requester*).
     cmd.env_clear();
@@ -1574,6 +1585,18 @@ mod tests {
         assert!(st.find("x/y", &q).is_some() && st.find("x/y", &None).is_some());
         st.add("z/z", &Scope::Any, By::Mac, &k, Duration::ZERO);
         assert!(st.find("z/z", &p).is_none(), "expired");
+    }
+
+    #[test]
+    fn ov_starts_the_agent_as_openvault() {
+        let d = tempfile::tempdir().unwrap();
+        let d = d.path().canonicalize().unwrap();
+        let (ov, main) = (d.join("ov"), d.join("openvault"));
+        std::fs::write(&ov, "").unwrap();
+        assert_eq!(agent_exe(ov.clone()), ov);
+        std::fs::write(&main, "").unwrap();
+        assert_eq!(agent_exe(ov), main);
+        assert_eq!(agent_exe(main.clone()), main);
     }
 
     #[test]

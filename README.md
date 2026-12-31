@@ -168,13 +168,19 @@ belong to the same team. Once:
    ```
 
    This puts the key into the login Keychain without showing it, connects the phone and
-   sends a test notification. Then move the file to a safe place or delete it.
+   sends a test notification. Then move the file to a safe place or delete it. Use
+   `openvault` here, not `ov`: macOS lets only the program that stored the key read it
+   without asking.
 
 `openvault phone push` alone connects and tests again (after pairing another phone, say);
-`openvault phone push --off` deletes the key from this Mac. A push that fails never holds up
-an approval; the reason is in `openvault audit`.
+`openvault phone push --off` deletes the key from this Mac. While
+`openvault phone push` waits for the phone (2 minutes at most), new requests do not reach the
+phone; they do when it ends. A push that fails never holds up an approval; the reason is in
+`openvault audit`.
 
-Apple sees a fixed text and a random request id: no names, project, command or requester.
+Apple sees a fixed text and a random request id, and [what any sender
+shows](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id): no names, project, command or
+requester.
 The Mac where the request was made sends the push, and only if it has the key and is paired
 with the phone, so two Macs that share a vault never send twice. The key does not sync.
 
@@ -300,8 +306,9 @@ Run the install command again with `--force`, then at the Mac, with the screen u
 2. `openvault ls`: macOS asks once whether the new version may use the Keychain item
    `openvault.meta`. Enter your login password and choose **Always Allow**. Until then
    every command, including the MCP server, waits for that answer.
-3. If you use push notifications: `openvault phone push` asks the same for `openvault.apns`.
-   Until then approvals work, but no push is sent.
+3. If you use push notifications: run `openvault phone push` and answer the same way for
+   `openvault.apns`. Until then approvals work, but the first push makes macOS ask, and none
+   is sent before you answer.
 4. Restart agent sessions that were already running; their MCP servers are still the
    old version.
 

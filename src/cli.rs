@@ -1077,6 +1077,7 @@ fn phone_push(v: &Vault, r: &phone::Record) -> Result<()> {
         )
     })?;
     eprintln!("openvault: open OpenVault on your iPhone (Tailscale on) and allow notifications. Waiting 2 minutes…");
+    eprintln!("openvault: the phone does not see new requests until this command ends");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let got = std::sync::atomic::AtomicBool::new(false);
     let done = || got.load(std::sync::atomic::Ordering::SeqCst);

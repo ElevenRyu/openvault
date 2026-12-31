@@ -89,6 +89,9 @@ mod keychain {
         if let Some(p) = test_file(v, s) {
             return Ok(util::write_atomic(&p, data.as_bytes())?);
         }
+        // Updating would keep the old item's access list, whoever made it. A new item
+        // trusts only this program.
+        delete(v, s)?;
         kc::set_generic_password(SERVICE, &account(v, s), data.as_bytes())
             .context("cannot write to the login Keychain")
     }
@@ -293,6 +296,8 @@ pub fn wake(v: &Vault, phone: &str, id: &str, until: u64) -> Result<()> {
 pub fn test(v: &Vault, phone: &str) -> Result<()> {
     let a = address(v, phone).context("the phone is not connected")?;
     let key = keychain::get(v, Slot::Key)?.context("there is no APNs key on this Mac")?;
+    // After an update macOS would ask about the previous version's token as well.
+    keychain::delete(v, Slot::Token)?;
     let p = payload("Notifications from your Mac work.");
     send(v, &key, a, &p, util::unix_now() + 300)
 }

@@ -242,12 +242,15 @@ a push is displayed as a request or can approve one.
 
 | Question | Answer | Test |
 |---|---|---|
-| What does Apple see? | a fixed text, a random request id, when it expires, the app's bundle id and the time. No names, project, command or requester | `a_push_carries_only_the_request_id_and_a_valid_token` |
+| What does Apple see? | a fixed text, a random request id, when it expires, the app's bundle id, the phone's push address and the time; this Mac's public IP address; the version of `curl` (User-Agent); your key id and team id (in the token). No names, project, command or requester | `a_push_carries_only_the_request_id_and_a_valid_token` |
 | Can a push hold up or weaken an approval? | no: it is sent on its own thread, with a time limit, after the request is already available to the phone. Failures only go to the audit log | `a_slow_or_refused_push_does_not_affect_the_approval` |
 | Who can change where pushes go? | the phone's address arrives with the app's messages, sealed with the pairing key, and is tied to the paired phone's signing key. Unpairing deletes it; one that Apple reports as gone is dropped | `the_push_address_follows_the_pairing` |
 
 * *Key storage.* The `.p8` key is in the login Keychain, like the metadata key: openvault
-  reads it without a prompt, other programs need your permission. It is not a vault secret,
+  reads it without a prompt, other programs need your permission. macOS recognises the exact
+  binary, so it asks once after each update, and `ov` counts as another program; the agent
+  therefore always runs as `openvault`. Importing replaces the item, so permissions given to
+  an older one do not carry over. It is not a vault secret,
   because reading one needs the very approval that the push is for, and the vault may be
   synced. It is not in the Secure Enclave, which cannot import keys. The key signs a token
   for Apple (valid for an hour, kept next to it) inside this process, with

@@ -85,6 +85,7 @@ struct RequestsView: View {
         } message: {
             Text("Also run “openvault phone remove” on the Mac.")
         }
+        .onChange(of: push.opened) { silent = 0 }
         .task(id: phase) {
             // An old result or request says nothing about now.
             if phase == .background {
