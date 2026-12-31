@@ -319,10 +319,16 @@ Whatever is merged to `main` is the release; there are no tags to publish. `upda
 fetches `main` over HTTPS from this repository, builds that exact commit on your Mac
 with the committed `Cargo.lock`, checks that the new binary runs and reports the commit,
 and only then swaps it in. If anything fails, the installed version stays. It does
-nothing when you are already current. It needs `git` and `cargo` on your `PATH`.
+nothing when you are already current. It uses `/usr/bin/git`, and `cargo` with `rustc`
+from `~/.cargo/bin`, Homebrew (its `rustup` too), `/usr/local/bin` or `/usr/bin` — not from your `PATH`. Your
+cargo configuration and environment are ignored and crates are downloaded afresh, so an
+update takes about a minute.
 
 Only a person can do it: it refuses to run without a terminal (so agents and the MCP
-server can't), and asks for Touch ID or your passphrase.
+server can't), and asks for Touch ID or the passphrase of the vault in `~/.openvault`,
+whatever `OPENVAULT_HOME` says. Without a vault there it refuses; reinstall with
+`cargo install` instead. `ov` becomes a link to `openvault`, so both are always the same
+version.
 
 ### Stop the Keychain password prompts
 
@@ -333,14 +339,16 @@ certificate that Apple issued ends that. A free Apple account is enough: Xcode �
 
 ```sh
 security find-identity -v -p codesigning          # lists your certificates
-openvault sign "Apple Development: …"             # the one you pick
+openvault sign "Apple Development: …"             # the one you pick; asks, then Touch ID
 openvault ls                                      # Always Allow, one last time
 openvault phone push                              # only with push notifications: the same
 ```
 
 `openvault update` signs every new build with the same certificate and installs nothing if
 that fails. A certificate name need not say which team it belongs to, so openvault never
-picks one itself. After `cargo install` by hand, run `openvault sign` again (no prompt
+picks one itself. Prefer a certificate of your **own personal team**: everyone who holds a
+signing key of the chosen team can make a program the Keychain takes for openvault.
+`sign` needs the vault (`openvault init` first). After `cargo install` by hand, run `openvault sign` again (no prompt
 follows). What this trades away:
 [threat model](docs/THREAT_MODEL.md#a-stable-signature-openvault-sign).
 

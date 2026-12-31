@@ -40,7 +40,7 @@ the tests that prove each property, and the explicit non-goals.
 | Push only wakes | fixed text and a random id; never delays or answers a request; key in the login Keychain, not in files, arguments or logs | `a_push_carries_only_the_request_id_and_a_valid_token`, `a_slow_or_refused_push_does_not_affect_the_approval`, `the_push_address_follows_the_pairing` |
 | Synced folder is untrusted | sealed records, local trust anchors, version vectors, explicit deletions; conflicts are kept | `tests/sync.rs`, `sync::tests` |
 | Only approved Macs | one-time code authenticates both directions, Touch ID to approve, keys sealed to the new Mac's Secure Enclave; removal changes all keys | `nobody_joins_without_the_code_and_a_swapped_key_is_refused`, `a_new_mac_does_not_accept_a_vault_from_someone_else`, `removing_a_mac_changes_every_key` |
-| Self-update is safe to fail and human only | fixed HTTPS source, exact commit built locally, no downgrade, atomic swap; terminal + Touch ID | `tests/update.rs` |
+| Self-update is safe to fail and human only | fixed HTTPS source, exact commit built locally, no downgrade, atomic swap; terminal + Touch ID of the account's vault; the caller's environment and cargo config are ignored | `tests/update.rs`, `tests/update_env.rs` |
 | Supply chain | `cargo deny`, `cargo audit`, unsafe confined, reproducible build, static musl binary | CI jobs `supply-chain`, `reproducible`, `static-linux` |
 
 ## Verifying a build

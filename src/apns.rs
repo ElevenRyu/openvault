@@ -168,6 +168,8 @@ pub fn import_key(
     // list, whoever made it. A new item trusts only this program.
     keychain::delete(v, Slot::Key { production })?;
     keychain::set(v, Slot::Key { production }, &key)?;
+    // The same for the token: a planted one would keep its access list.
+    keychain::delete(v, Slot::Token { production })?;
     drop_token(v, production)
 }
 

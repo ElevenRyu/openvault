@@ -119,6 +119,35 @@ pub fn ppid() -> u32 {
     unsafe { libc::getppid() as u32 }
 }
 
+/// The home directory of this account, from the password database: unlike `$HOME`,
+/// whoever starts the program cannot choose it.
+pub fn account_home() -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: passwd is plain old data, for which all-zero is valid.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer describes memory that outlives the call.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || pw.pw_dir.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "this account has no home directory",
+        ));
+    }
+    // SAFETY: on success pw_dir is a NUL-terminated string inside `buf`.
+    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    Ok(std::ffi::OsString::from_vec(dir.to_bytes().to_vec()).into())
+}
+
 /// Best-effort name of the parent process (for the audit log's "who").
 pub fn parent_process_name() -> Option<String> {
     process_name(ppid())

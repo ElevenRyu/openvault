@@ -177,21 +177,46 @@ the supply chain.
 
 **What you trust:** GitHub's TLS certificate and hosting, whoever can push to `main` of
 `ElevenRyu/openvault` (merging is releasing: there is no separate signature or review
-gate on your Mac), the crates pinned in `Cargo.lock`, and your own `git` and `cargo`.
+gate on your Mac), crates.io with the versions and checksums pinned in `Cargo.lock`, and
+the system's `git` and your installed `cargo` and `rustc`.
 
 | Control | Detail |
 |---|---|
 | One source | a fixed HTTPS URL; no flag or environment variable changes it; user and system git config (`url.insteadOf`) is ignored |
-| Exact commit | the commit shown is the one checked out and built (`cargo install --locked`); no binaries are downloaded |
+| Exact commit | the commit shown is the one checked out and built (`cargo build --locked`); no binaries are downloaded |
 | No silent downgrade | `main` must contain the installed commit, so rewritten history is refused |
-| Fail closed | the new binary must run and report that commit; only then an atomic rename replaces the old one |
-| Private build | a 0700 directory under `~/.cache/openvault`; `RUSTFLAGS`, `RUSTC_WRAPPER` and `GIT_*` are not passed on |
-| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase; there is no MCP tool |
+| Fail closed | the new binary must run and report that commit; only then a rename replaces the old one, and `ov` is a link to it |
+| Fixed programs | `/usr/bin/git`; `cargo` and `rustc` from `~/.cargo/bin`, Homebrew, `/usr/local/bin` or `/usr/bin`; the caller's `PATH` is not searched |
+| Private build | a 0700 directory under `~/.cache/openvault` with an empty `CARGO_HOME` and `HOME`; nothing else of the environment is passed on; cargo runs from `/` and the checkout is its own workspace, so no user's `.cargo/config.toml`, profile or wrapper applies |
+| System tools first | the linker and everything else come from `/usr/bin` and `/bin`; the `xcrun` lookup cache is not used |
+| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase **of the vault in the account's `~/.openvault`** (not `OPENVAULT_HOME` or `HOME`; without that vault it refuses); `openvault sign` is gated the same way; both, and failed unlocks, are logged; there is no MCP tool |
+| One at a time | `update` and `sign` take a lock; session agents are stopped before and after the swap |
 
-**Not covered:** a stolen GitHub account or a malicious merge ships to you on your next
+**The gate needs a vault in `~/.openvault` to mean something.** An account that has none
+(you keep it elsewhere with `OPENVAULT_HOME`, or never ran `openvault init`) is one where
+an agent can create it, with a passphrase it chose, and then pass. `update` still installs
+only the official `main`; `sign` signs with a certificate of your Keychain that the agent
+picks.
+
+**Not covered.** A stolen GitHub account or a malicious merge ships to you on your next
 update. Protect `main` (2FA, required reviews and checks), and read the listed commits
-before you answer. Code already running as you can replace the binary without
-`openvault update`, so the human gate only stops an agent from using this command.
+before you answer. **Code already running as you is not stopped by any of this**; the gate
+only keeps an agent from getting there through openvault's own commands. Such code can:
+
+- overwrite the installed binary, or `openvault` somewhere else on your `PATH`, directly;
+- replace `cargo` or `rustc` where they live (`~/.cargo/bin` and Homebrew are yours to
+  write), add one earlier in the search order, or point rustup's default toolchain
+  (`~/.rustup`) at its own compiler;
+- put its own `age-plugin-se` on your `PATH`: it cannot unlock without you, but it sees
+  the value key when you do;
+- edit the sources or the built binary under `~/.cache/openvault` during an update;
+- move `~/.openvault` aside for a moment, create a vault of its own there with a
+  passphrase it knows, pass the gate of `update` or `sign`, and put yours back. Your
+  having a vault does not prevent this; only a check that depends on no file would
+  (macOS LocalAuthentication, not implemented). It gains what the previous paragraph
+  says: the official `main`, or a certificate of the agent's choice;
+- inject a library (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`) into a build that is not
+  signed with `openvault sign`, and so has no hardened runtime.
 
 ### A stable signature (`openvault sign`)
 
@@ -200,12 +225,14 @@ notification key) without asking if it matches what the item remembers. For an a
 build that is the hash of its code, hence a password prompt after every build. After
 `openvault sign` it is the identifier `io.github.elevenryu.openvault` and your Apple team.
 
-**The price:** whoever can use your signing key can make a program that passes as openvault,
-and `codesign` usually does not ask. Code running as you could so read the metadata key
-(secret names and descriptions) and the push key without a prompt. It still cannot read a
-secret's value: that needs Touch ID, your passphrase or the phone. The hardened runtime
-keeps other code from being injected into the signed program. If names matter more to you
-than the prompts, do not sign.
+**The price:** the trust is as wide as the **whole team**. Whoever can use any signing key
+of that team, on any Mac — every member of a company team, or a CI server that holds one —
+can make a program that passes as openvault, and `codesign` usually does not ask. Use your
+own personal team. Code running as you could so read the metadata key (secret names and
+descriptions) and the push key without a prompt. It still cannot read a secret's value:
+that needs Touch ID, your passphrase or the phone. The hardened runtime keeps other code
+from being injected into the signed program. If names matter more to you than the prompts,
+do not sign.
 
 ## Grants (approve an item once, use it for a while)
 
