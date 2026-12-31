@@ -16,6 +16,28 @@ struct Pairing: Codable, Equatable {
     let vault: String
     let addr: String
     let key: String
+    /// What the Mac calls itself. Older versions of openvault do not say.
+    let name: String?
+
+    /// The address without the port.
+    var host: String {
+        String(addr[..<(addr.lastIndex(of: ":") ?? addr.endIndex)])
+    }
+
+    /// Names this pairing in a push (`push_tag` in src/phone.rs).
+    var tag: String {
+        String(Data(SHA256.hash(data: Data("openvault-push-tag-v1\n\(key)".utf8))).hex.prefix(16))
+    }
+
+    /// A name from a Mac or a text field, fit to be shown.
+    static func label(_ s: String?) -> String? {
+        let printable = (s ?? "").unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        }
+        let t = String(String.UnicodeScalarView(printable.prefix(40)))
+            .trimmingCharacters(in: .whitespaces)
+        return t.isEmpty ? nil : t
+    }
 
     static func parse(_ text: String) throws -> Pairing {
         guard let p = try? JSONDecoder().decode(Pairing.self, from: Data(text.utf8)),
@@ -105,6 +127,21 @@ enum Wire {
         guard let raw = Data(hex: line) else { throw ProtocolError("Bad answer from the Mac.") }
         let pt = try ChaChaPoly.open(.init(combined: raw), using: key, authenticating: aad)
         return try JSONSerialization.jsonObject(with: pt) as? [String: Any] ?? [:]
+    }
+
+    // MARK: push
+
+    /// What the Mac needs to ring this phone. The signing profile says which of
+    /// Apple's two push services the app belongs to; apps from the store have none.
+    static func pushAddress(token: Data, topic: String, profile: Data?) -> [String: String] {
+        var env = "production"
+        if let p = profile, let key = p.range(of: Data("<key>aps-environment</key>".utf8)),
+            let end = p[key.upperBound...].range(of: Data("</string>".utf8)),
+            p[key.upperBound..<end.lowerBound].range(of: Data("development".utf8)) != nil
+        {
+            env = "development"
+        }
+        return ["token": token.hex, "topic": topic, "env": env]
     }
 
     // MARK: approval

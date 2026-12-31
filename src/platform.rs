@@ -281,6 +281,50 @@ pub fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<(u32, Option<u32>)
     }
 }
 
+/// ECDSA P-256 / SHA-256 with a private key in X9.63 form (`04 || X || Y || K`),
+/// by Security.framework. The key is not stored anywhere. DER signature.
+#[cfg(target_os = "macos")]
+pub fn sign_p256(key: &[u8], msg: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::data::CFData;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+    use security_framework::key::{Algorithm, SecKey};
+    use security_framework_sys::item::{
+        kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom,
+    };
+
+    // SAFETY: these are constant CFStrings exported by Security.framework.
+    let attrs: CFDictionary<CFString, CFType> = unsafe {
+        CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::wrap_under_get_rule(kSecAttrKeyType),
+                CFString::wrap_under_get_rule(kSecAttrKeyTypeECSECPrimeRandom).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrKeyClass),
+                CFString::wrap_under_get_rule(kSecAttrKeyClassPrivate).as_CFType(),
+            ),
+        ])
+    };
+    let data = CFData::from_buffer(key);
+    // SAFETY: both arguments outlive the call; a null error pointer is allowed; a
+    // non-null result is a new key that we own (create rule).
+    let key = unsafe {
+        let k = security_framework_sys::key::SecKeyCreateWithData(
+            data.as_concrete_TypeRef(),
+            attrs.as_concrete_TypeRef(),
+            std::ptr::null_mut(),
+        );
+        if k.is_null() {
+            anyhow::bail!("not a P-256 private key");
+        }
+        SecKey::wrap_under_create_rule(k)
+    };
+    key.create_signature(Algorithm::ECDSASignatureMessageX962SHA256, msg)
+        .map_err(|_| anyhow::anyhow!("signing failed"))
+}
+
 /// Ignore SIGHUP (the session agent must outlive the terminal that started it).
 pub fn ignore_hangup() {
     // SAFETY: installing SIG_IGN for a standard signal.

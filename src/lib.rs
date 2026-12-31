@@ -3,6 +3,7 @@
 //! `unsafe` is denied everywhere except the single audited `platform` module.
 #![deny(unsafe_code)]
 
+pub mod apns;
 pub mod audit;
 pub mod cli;
 pub mod discover;

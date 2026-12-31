@@ -15,6 +15,7 @@ defend against, how, and — just as important — what we do not.
 | Metadata key (X25519 + 256-bit HMAC name key) | wrapped by the value key (`keys/meta.age`) and the recovery key; cached in the macOS login Keychain (or a 0600 local file on Linux) |
 | Phone keys (two P-256: open wraps, sign approvals) | in the iPhone's Secure Enclave, Face ID for every use. The Mac has only the public halves (`phone/phone.json`) |
 | Phone wraps | `phone/w/<id>.json`: the age *file key* of one secret, sealed to the phone |
+| APNs signing key (optional) | this Mac's login Keychain (`openvault.apns`). It can only send notifications to your own app |
 | Other Macs | each has the value key sealed to its own Secure Enclave, and the metadata key in its own Keychain |
 | Recovery key (X25519) | on paper, offline. Never stored by openvault |
 
@@ -206,7 +207,12 @@ Tests: `tests/session.rs`, `session::tests`.
 
 ## Approval from the iPhone (Face ID)
 
-`openvault phone enroll` pairs one iPhone running the app in `ios/`. From then on
+`openvault phone enroll` pairs one iPhone running the app in `ios/`; that iPhone can be
+paired with several Macs, each with its own Secure Enclave keys, pairing key and address.
+An answer is signed with the keys of the Mac that asked and sent only to it. The app names
+a Mac as it called itself at pairing (for a pairing made by an earlier version, at its first
+answer), or as you rename it, and adds the address when two names are equal. A Mac cannot
+rename itself later. From then on
 a request that is not covered by a grant goes to the phone (and, if someone could
 be at the Mac, to Touch ID at the same time; the first answer wins).
 
@@ -232,7 +238,38 @@ with the hash of the whole request.
 **Network.** The agent listens only while a request is waiting, only on the Mac's
 Tailscale address (other than loopback nothing else is accepted, so never a LAN
 or public interface), and needs no `tailscale serve` or `funnel`. No third-party service is
-involved. The optional `--notify` command is told nothing about the request.
+involved in an approval. The optional `--notify` command is told nothing about the request.
+
+**Push notifications (optional).** The agent tells Apple's push service (APNs) directly
+that something is waiting. A push only wakes you: the app takes the request id from it, asks
+the paired Mac for the open requests, and shows that one or says that it is gone. Nothing in
+a push is displayed as a request or can approve one.
+
+| Question | Answer | Test |
+|---|---|---|
+| What does Apple see? | a fixed text, a random request id, a tag that stays the same for one pairing (a hash of its pairing key), when it expires, the app's bundle id, the phone's push address and the time; this Mac's public IP address; the version of `curl` (User-Agent); your key id and team id (in the token). No names, project, command or requester | `a_push_carries_only_the_request_id_and_a_valid_token` |
+| Can a push hold up or weaken an approval? | no: it is sent on its own thread, with a time limit, after the request is already available to the phone. Failures only go to the audit log | `a_slow_or_refused_push_does_not_affect_the_approval` |
+| Who can change where pushes go? | the phone's address arrives with the app's messages, sealed with the pairing key, and is tied to the paired phone's signing key. Unpairing deletes it; one that Apple reports as gone is dropped | `the_push_address_follows_the_pairing` |
+
+* *Key storage.* The `.p8` key is in the login Keychain, like the metadata key: openvault
+  reads it without a prompt, other programs need your permission. macOS recognises the exact
+  binary, so it asks again after each update, and `ov` counts as another program. The agent
+  therefore runs as `openvault` if that is installed next to `ov`, and `ov phone push` is
+  refused. Importing replaces the item, so permissions given to
+  an older one do not carry over. It is not a vault secret,
+  because reading one needs the very approval that the push is for, and the vault may be
+  synced. It is not in the Secure Enclave, which cannot import keys. The key signs a token
+  for Apple (valid for an hour, kept next to it) inside this process, with
+  Security.framework; only that token goes to macOS's `curl`, through stdin.
+* *If the key leaks,* its holder still needs the phone's address to send it notifications
+  that look like openvault's. They lead to the app, which shows what the Mac really asks.
+  Use a key restricted to this app, and revoke it in your Apple developer account.
+* *Same-user processes* can read or change the phone's address in `phone/` and so keep pushes
+  from arriving. Somebody who recorded the app's messages on the network could bring back
+  an old address until the app is next opened during a request. Either way you miss a
+  notification; no approval is gained.
+* *One Mac sends:* the one where the request was made. Requests, the pairing and the key are
+  all local to a Mac and never in the synced folder.
 
 **Why an app and not a web page with a passkey.** A page would have to be served
 by the Mac, and an agent running as the same user could serve a changed one:

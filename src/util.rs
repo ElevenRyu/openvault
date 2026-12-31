@@ -16,6 +16,14 @@ pub fn now_utc() -> String {
     format_utc(secs)
 }
 
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Format seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn format_utc(secs: i64) -> String {
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
@@ -113,8 +121,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
-/// Base64 encoding (standard or URL-safe alphabet, optional padding). Used only to
-/// build redaction patterns, never for anything cryptographic.
+/// Base64 encoding (standard or URL-safe alphabet, optional padding). Used to
+/// build redaction patterns and to write JSON web tokens.
 pub fn base64(data: &[u8], url_safe: bool, pad: bool) -> String {
     let alphabet: &[u8; 64] = if url_safe {
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"

@@ -25,6 +25,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret;
@@ -540,16 +541,63 @@ pub fn pairing_code(pair_key: &str, p: &Paired) -> String {
 }
 
 pub fn pairing_link(vault_id: &str, addr: &SocketAddr, pair_key: &str) -> String {
-    json!({"v": 1, "vault": vault_id, "addr": addr.to_string(), "key": pair_key}).to_string()
+    json!({"v": 1, "vault": vault_id, "addr": addr.to_string(), "key": pair_key,
+        "name": computer_name()})
+    .to_string()
+}
+
+/// What the owner calls this Mac, so a phone paired with several can tell them apart.
+pub fn computer_name() -> &'static str {
+    // The app asks every two seconds while a request waits.
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let out = |bin: &str, args: &[&str]| {
+            let o = std::process::Command::new(bin).args(args).output().ok()?;
+            let name = clean_label(String::from_utf8_lossy(&o.stdout).trim(), 40);
+            (o.status.success() && !name.is_empty()).then_some(name)
+        };
+        out("/usr/sbin/scutil", &["--get", "ComputerName"])
+            .or_else(|| out("hostname", &[]))
+            .unwrap_or_default()
+    })
+}
+
+/// Names this pairing in a push, so the app knows which of its Macs rang without
+/// Apple learning a name. The app computes the same from the pairing key.
+pub fn push_tag(pair_key: &str) -> String {
+    util::sha256_hex(format!("openvault-push-tag-v1\n{pair_key}").as_bytes())[..16].to_string()
 }
 
 pub fn render_qr(text: &str) -> Result<String> {
     let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)?;
-    Ok(code
-        .render::<qrcode::render::unicode::Dense1x2>()
-        .dark_color(qrcode::render::unicode::Dense1x2::Light)
-        .light_color(qrcode::render::unicode::Dense1x2::Dark)
-        .build())
+    let (width, modules) = (code.width(), code.to_colors());
+    Ok(draw_qr(width, |x, y| {
+        modules[y * width + x] == qrcode::Color::Dark
+    }))
+}
+
+/// Two rows of modules per line, in black and white of the 256-colour cube, which
+/// themes do not change: the code is never inverted, whatever the terminal looks like.
+/// Cells of one colour are blanks, whose background also fills the space between
+/// lines.
+fn draw_qr(width: usize, dark: impl Fn(usize, usize) -> bool) -> String {
+    const QUIET: usize = 4;
+    let size = width + 2 * QUIET;
+    let dark = |x: usize, y: usize| {
+        let inside = |v: usize| (QUIET..QUIET + width).contains(&v);
+        inside(x) && inside(y) && dark(x - QUIET, y - QUIET)
+    };
+    let colour = |d: bool| if d { 16 } else { 231 };
+    let mut out = String::new();
+    for y in (0..size).step_by(2) {
+        for x in 0..size {
+            let (top, bottom) = (colour(dark(x, y)), colour(dark(x, y + 1)));
+            let glyph = if top == bottom { ' ' } else { '\u{2580}' };
+            out += &format!("\x1b[38;5;{top};48;5;{bottom}m{glyph}");
+        }
+        out += "\x1b[0m\n";
+    }
+    out
 }
 
 fn valid_point(hex: &str) -> bool {
@@ -646,6 +694,18 @@ mod tests {
         ] {
             assert!(check_addr(&bad.parse().unwrap()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_qr_code_sets_both_colours_of_every_cell() {
+        // One dark module at the top left of the code, after a margin of 4.
+        let out = draw_qr(1, |_, _| true);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5);
+        let (white, black) = ("\x1b[38;5;231;48;5;231m ", "\x1b[38;5;16;48;5;231m\u{2580}");
+        assert_eq!(lines[0], format!("{}\x1b[0m", white.repeat(9)));
+        let middle = format!("{}{black}{}\x1b[0m", white.repeat(4), white.repeat(4));
+        assert_eq!(lines[2], middle);
     }
 
     #[test]

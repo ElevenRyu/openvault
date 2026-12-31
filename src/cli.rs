@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
+use crate::apns;
 use crate::audit;
 use crate::discover;
 use crate::import::{self, Conflict, Format};
@@ -286,6 +287,22 @@ enum PhoneCmd {
     Sync,
     /// Set (or, without a command, clear) the notification command.
     Notify { command: Option<String> },
+    /// Push notifications straight from this Mac to Apple. With a key file: import it
+    /// into the login Keychain. Then connect the phone and send a test notification.
+    Push {
+        /// APNs signing key (.p8) from your Apple developer account.
+        #[arg(requires_all = ["key_id", "team_id"])]
+        key: Option<PathBuf>,
+        /// The key's 10-character id.
+        #[arg(long, requires = "key")]
+        key_id: Option<String>,
+        /// Your 10-character Apple developer team id.
+        #[arg(long, requires = "key")]
+        team_id: Option<String>,
+        /// Delete the key from this Mac and stop sending.
+        #[arg(long, conflicts_with = "key")]
+        off: bool,
+    },
     /// Unpair the phone and end every grant.
     Remove,
 }
@@ -1002,6 +1019,7 @@ fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
                     stale.join(", ")
                 );
             }
+            println!("push notifications: {}", apns::status(&v, &r.sign_pk)?);
         }
         PhoneCmd::Sync => {
             paired()?;
@@ -1015,6 +1033,30 @@ fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
             r.notify = command;
             phone::save(&v, &r)?;
         }
+        PhoneCmd::Push { off: true, .. } => {
+            apns::forget_key(&v)?;
+            eprintln!("openvault: push notifications are off; revoke the key in your Apple developer account if you no longer need it");
+        }
+        PhoneCmd::Push {
+            key,
+            key_id,
+            team_id,
+            ..
+        } => {
+            // What `ov` stores in the Keychain, `openvault` cannot read without asking.
+            let me = std::env::current_exe()?.canonicalize()?;
+            if me.ends_with("ov") {
+                bail!("run `openvault phone push` instead of `ov phone push`");
+            }
+            if let (Some(k), Some(kid), Some(team)) = (key, key_id, team_id) {
+                apns::import_key(&v, &k, &kid, &team)?;
+                eprintln!(
+                    "openvault: the key is in this Mac's login Keychain; {} is not needed any more (Apple does not let you download it again)",
+                    k.display()
+                );
+            }
+            phone_push(&v, &paired()?)?;
+        }
         PhoneCmd::Remove => {
             session::lock(&v)?;
             if phone::remove(&v)? {
@@ -1026,6 +1068,51 @@ fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Get the phone's push address and prove that a notification goes through.
+fn phone_push(v: &Vault, r: &phone::Record) -> Result<()> {
+    if !apns::has_key(v)? {
+        bail!("there is no APNs key on this Mac; run `openvault phone push KEY.p8 --key-id ID --team-id ID`");
+    }
+    let listener = std::net::TcpListener::bind(r.addr).with_context(|| {
+        format!(
+            "cannot listen on {} (is Tailscale on, or a request waiting?)",
+            r.addr
+        )
+    })?;
+    eprintln!("openvault: open OpenVault on your iPhone (Tailscale on) and allow notifications. Waiting 2 minutes…");
+    eprintln!("openvault: the phone does not see new requests until this command ends");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let got = std::sync::atomic::AtomicBool::new(false);
+    let done = || got.load(std::sync::atomic::Ordering::SeqCst);
+    let name = phone::computer_name();
+    phone::serve(
+        &listener,
+        &r.pair_key,
+        &v.cfg.id,
+        &|| done() || std::time::Instant::now() >= until,
+        &|m| {
+            if m["push"].is_object() && apns::remember(v, &r.sign_pk, &m["push"]).is_ok() {
+                got.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            // `push`: the app may now ask the owner to allow notifications.
+            serde_json::json!({"ok": m["op"] == "pending", "requests": [], "push": true,
+                "name": name})
+        },
+    )?;
+    drop(listener);
+    if !done() {
+        bail!("the phone did not send its push address. Is the app up to date, built with the Push Notifications capability (ios/README.md), and allowed to notify in Settings?");
+    }
+    apns::test(v, &r.sign_pk, &phone::push_tag(&r.pair_key))?;
+    eprintln!("openvault: Apple accepted a test notification; it should be on your iPhone now");
+    if r.notify.is_some() {
+        eprintln!(
+            "openvault: your `phone notify` command still runs too; `openvault phone notify` clears it"
+        );
+    }
+    Ok(())
 }
 
 fn phone_enroll(
@@ -1069,7 +1156,7 @@ fn phone_enroll(
     if s.trim() != "yes" {
         let why = "pairing code not confirmed".to_string();
         audit::record(&v.home, "phone-enroll", &[], false, Some(why), "cli")?;
-        bail!("not paired");
+        bail!("not paired; if the app lists this Mac now, remove it there");
     }
     // Only the value key can make wraps, so this needs Touch ID.
     let vk = unlock::value_key(v, false)?;

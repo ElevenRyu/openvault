@@ -66,7 +66,7 @@ static on Linux).
   keys/meta.age          metadata key, sealed by the value key
   v/9f2c…e1.age          a secret value     (file id = HMAC(name); padded to 256 B)
   m/9f2c…e1.age          its metadata: name, env var, description, tags, scope
-  phone/                 paired iPhone: public keys, per-secret keys sealed to it
+  phone/                 paired iPhone: public keys, per-secret keys sealed to it, push address
   audit.log              hash-chained log of every use (never values)
   sync/                  if synced: the current change files and what this Mac has seen
 ```
@@ -97,7 +97,7 @@ static on Linux).
 | `openvault audit [verify]` | Show / verify the audit log. |
 | `openvault unlock [NAME…] [--for 15m]` / `openvault lock` | Approve secrets ahead of time (no names: all not tagged `confirm`) / end every grant. |
 | `openvault grants` | What is approved right now, where, and for how long. |
-| `openvault phone enroll\|status\|sync\|notify\|remove` | Approve from your iPhone with Face ID. |
+| `openvault phone enroll\|status\|sync\|push\|notify\|remove` | Approve from your iPhone with Face ID. |
 | `openvault sync …`, `openvault mac …` | [Use the vault on all your Macs](#use-it-on-all-your-macs-icloud-drive). |
 | `openvault mcp` | MCP stdio server for agents. |
 
@@ -136,17 +136,55 @@ These grants stay valid while the Mac's screen is locked, but the Mac must be aw
 2. At the Mac: `openvault phone enroll`, scan the code in the app, check that both
    show the same code, type `yes`, Touch ID.
 
-When something needs approval, open the app; requests wait 5 minutes. For a nudge,
-set any command that reaches your phone: `openvault phone notify 'my-notify "openvault"'`.
-It gets no details. New or changed secrets can be approved on the phone after the next
+When something needs approval, open the app; requests wait 5 minutes. To be told, set up
+[push notifications](#push-notifications), or any command of your own that reaches your
+phone: `openvault phone notify 'my-notify "openvault"'`. It gets no details. New or changed secrets can be approved on the phone after the next
 Touch ID at the Mac (`openvault phone sync` does it right away).
 
-Nothing goes through a server: the phone talks to the Mac's Tailscale address, and only
+No approval goes through a server: the phone talks to the Mac's Tailscale address, and only
 while a request is waiting. Approvals are cryptographically bound to one request, and
 values never leave the Mac. [How and why](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id).
 
-The app remembers one Mac. Each Mac is paired on its own, so pairing a second Mac
-replaces the first one in the app.
+One iPhone can be paired with several Macs: run `openvault phone enroll` on each and add it
+under *Macs* in the app. Every Mac gets its own keys, and requests say which Mac they are
+from (notifications too, in an app built as in [ios/README.md](ios/README.md#push-notifications)
+on the command line). To remove one, remove it in the app and run `openvault phone remove`
+on that Mac.
+
+### Push notifications
+
+Optional. Your Mac tells Apple's push service directly that something is waiting; tapping
+the notification opens that request. Without this, everything works as before.
+
+This needs a paid Apple Developer Program membership, because the app and the key must
+belong to the same team. Once:
+
+1. Build the app [with push notifications](ios/README.md#push-notifications).
+2. In your [developer account](https://developer.apple.com/account/resources/authkeys/list),
+   *Keys* → **+** → *Apple Push Notifications service* → *Configure*: environment **Sandbox**
+   (for an app installed from Xcode), *Topic Specific*, the app's bundle identifier.
+   Download the `.p8` file and note the key id and your team id.
+3. At the Mac, with the app open on the phone:
+
+   ```sh
+   openvault phone push AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --team-id YYYYYYYYYY
+   ```
+
+   This puts the key into the login Keychain without showing it, connects the phone and
+   sends a test notification. Then move the file to a safe place or delete it.
+
+`openvault phone push` alone connects and tests again (after pairing another phone, say);
+`openvault phone push --off` deletes the key from this Mac. While
+`openvault phone push` waits for the phone (2 minutes at most), new requests do not reach the
+phone; they do when it ends. A push that fails never holds up an approval; the reason is in
+`openvault audit`.
+
+Apple sees a fixed text, a random request id and a tag for the pairing (the app turns it
+into the Mac's name on the phone), and [what any sender
+shows](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id): no names, project, command or
+requester.
+The Mac where the request was made sends the push, and only if it has the key and is paired
+with the phone, so two Macs that share a vault never send twice. The key does not sync.
 
 ## Use it on all your Macs (iCloud Drive)
 
@@ -184,7 +222,7 @@ Mac asks for its own Touch ID and is ready. The same recovery key works for both
   other, both versions are kept until you pick one. An edit wins over a simultaneous delete.
 * **Offline, not downloaded yet, files missing from the folder:** openvault says so and works
   with this Mac's copy. Only `openvault rm` deletes a secret on the other Macs.
-* **Per Mac, never synced:** the audit log, the phone pairing, grants, unlock settings and
+* **Per Mac, never synced:** the audit log, the phone pairing, the push notification key, grants, unlock settings and
   import undo records. `--scope` directories are absolute paths, so a scoped secret
   only works on Macs that have the same path.
 * **Removing a Mac** prints a **new recovery key** (the old one stops working), and any third
@@ -270,7 +308,10 @@ Run the install command again with `--force`, then at the Mac, with the screen u
 2. `openvault ls`: macOS asks once whether the new version may use the Keychain item
    `openvault.meta`. Enter your login password and choose **Always Allow**. Until then
    every command, including the MCP server, waits for that answer.
-3. Restart agent sessions that were already running; their MCP servers are still the
+3. If you use push notifications: run `openvault phone push` and answer the same way for
+   `openvault.apns` (it may ask twice: the key, and the token made from it). Until then approvals work, but the first push makes macOS ask, and none
+   is sent before you answer.
+4. Restart agent sessions that were already running; their MCP servers are still the
    old version.
 
 ## Threat model (summary)
