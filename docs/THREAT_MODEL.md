@@ -177,21 +177,31 @@ the supply chain.
 
 **What you trust:** GitHub's TLS certificate and hosting, whoever can push to `main` of
 `ElevenRyu/openvault` (merging is releasing: there is no separate signature or review
-gate on your Mac), the crates pinned in `Cargo.lock`, and your own `git` and `cargo`.
+gate on your Mac), crates.io with the versions and checksums pinned in `Cargo.lock`, and
+the system's `git` and your installed `cargo` and `rustc`.
 
 | Control | Detail |
 |---|---|
 | One source | a fixed HTTPS URL; no flag or environment variable changes it; user and system git config (`url.insteadOf`) is ignored |
-| Exact commit | the commit shown is the one checked out and built (`cargo install --locked`); no binaries are downloaded |
+| Exact commit | the commit shown is the one checked out and built (`cargo build --locked`); no binaries are downloaded |
 | No silent downgrade | `main` must contain the installed commit, so rewritten history is refused |
-| Fail closed | the new binary must run and report that commit; only then an atomic rename replaces the old one |
-| Private build | a 0700 directory under `~/.cache/openvault`; `RUSTFLAGS`, `RUSTC_WRAPPER` and `GIT_*` are not passed on |
-| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase; there is no MCP tool |
+| Fail closed | the new binary must run and report that commit; only then a rename replaces the old one, and `ov` is a link to it |
+| Fixed programs | `/usr/bin/git`; `cargo` and `rustc` from `~/.cargo/bin`, Homebrew, `/usr/local/bin` or `/usr/bin`; the caller's `PATH` is not searched |
+| Private build | a 0700 directory under `~/.cache/openvault` with an empty `CARGO_HOME` and `HOME`; nothing else of the environment is passed on; cargo runs from `/` and the checkout is its own workspace, so no user's `.cargo/config.toml`, profile or wrapper applies |
+| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase **of the vault in the account's `~/.openvault`** (not `OPENVAULT_HOME` or `HOME`; without that vault it refuses); `openvault sign` is gated the same way; both are logged; there is no MCP tool |
+| One at a time | `update` and `sign` take a lock; session agents are stopped before and after the swap |
 
-**Not covered:** a stolen GitHub account or a malicious merge ships to you on your next
+**Not covered.** A stolen GitHub account or a malicious merge ships to you on your next
 update. Protect `main` (2FA, required reviews and checks), and read the listed commits
-before you answer. Code already running as you can replace the binary without
-`openvault update`, so the human gate only stops an agent from using this command.
+before you answer. **Code already running as you is not stopped by any of this**; the gate
+only keeps an agent from getting there through openvault's own commands. Such code can:
+
+- overwrite the installed binary, or `openvault` somewhere else on your `PATH`, directly;
+- replace `cargo` or `rustc` where they live (`~/.cargo/bin` and Homebrew are yours to
+  write), or point rustup's default toolchain (`~/.rustup`) at its own compiler;
+- tamper with `~/.openvault`, for example swap in a vault whose passphrase it knows;
+- inject a library (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`) into a build that is not
+  signed with `openvault sign`, and so has no hardened runtime.
 
 ### A stable signature (`openvault sign`)
 
@@ -200,12 +210,14 @@ notification key) without asking if it matches what the item remembers. For an a
 build that is the hash of its code, hence a password prompt after every build. After
 `openvault sign` it is the identifier `io.github.elevenryu.openvault` and your Apple team.
 
-**The price:** whoever can use your signing key can make a program that passes as openvault,
-and `codesign` usually does not ask. Code running as you could so read the metadata key
-(secret names and descriptions) and the push key without a prompt. It still cannot read a
-secret's value: that needs Touch ID, your passphrase or the phone. The hardened runtime
-keeps other code from being injected into the signed program. If names matter more to you
-than the prompts, do not sign.
+**The price:** the trust is as wide as the **whole team**. Whoever can use any signing key
+of that team, on any Mac — every member of a company team, or a CI server that holds one —
+can make a program that passes as openvault, and `codesign` usually does not ask. Use your
+own personal team. Code running as you could so read the metadata key (secret names and
+descriptions) and the push key without a prompt. It still cannot read a secret's value:
+that needs Touch ID, your passphrase or the phone. The hardened runtime keeps other code
+from being injected into the signed program. If names matter more to you than the prompts,
+do not sign.
 
 ## Grants (approve an item once, use it for a while)
 

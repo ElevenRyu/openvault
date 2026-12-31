@@ -436,23 +436,79 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
     }
 }
 
+/// Whether a person could be at the other end: input, output and errors are all
+/// a terminal. Agents and `openvault mcp` run commands with pipes.
+fn at_terminal() -> bool {
+    util::stdin_is_tty() && util::stdout_is_tty() && io::stderr().is_terminal()
+}
+
+/// Proof that a person wants the installed program replaced: a typed `y`, then
+/// Touch ID or the passphrase. A `y` can be faked through a pseudo-terminal; the
+/// other cannot. Returns the vault that asked, for the audit log, or `None` on "no".
+fn confirm_replacing(question: &str) -> Result<Option<Vault>> {
+    eprint!("\n{question} [y/N] ");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        return Ok(None);
+    }
+    let v = update::person_vault(&platform::account_home()?)?;
+    drop(unlock::value_key(&v, true)?);
+    Ok(Some(v))
+}
+
+/// Stop the session agents: that of the vault that confirmed, and that of
+/// `OPENVAULT_HOME` if it is another one.
+fn lock_agents(person: &Vault) -> Result<()> {
+    session::lock(person)?;
+    if let Ok(v) = Vault::open() {
+        if v.home != person.home {
+            session::lock(&v)?;
+        }
+    }
+    Ok(())
+}
+
 /// Re-sign the installed programs. The copy is swapped in like an update.
 fn cmd_sign(identity: &str) -> Result<i32> {
+    if !at_terminal() {
+        bail!("only a person at a terminal can sign openvault");
+    }
     if !cfg!(target_os = "macos") {
         bail!("`openvault sign` is only needed on macOS");
     }
     let exe = std::env::current_exe()?.canonicalize()?;
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let work = update::Workspace::new(&Path::new(&home).join(".cache/openvault"))?;
-    let copy = work.dir.join("openvault");
-    std::fs::copy(&exe, &copy).context("could not copy openvault")?;
-    let s = sign::sign(&copy, identity)?;
-    // The agent of the old signature goes away.
-    let vault_dir = vault::home_dir()?;
-    if vault_dir.join("vault.json").exists() {
-        session::lock(&Vault::open()?)?;
-    }
-    update::install(&copy, &exe)?;
+    let question = format!("Sign {} with {identity:?}?", exe.display());
+    let Some(person) = confirm_replacing(&question)? else {
+        eprintln!("openvault: not signed");
+        return Ok(1);
+    };
+    let result = (|| -> Result<sign::Signature> {
+        let cache = update::cache_dir()?;
+        let _lock = update::exclusive(&cache)?;
+        let work = update::Workspace::new(&cache)?;
+        let copy = work.dir.join("openvault");
+        std::fs::copy(&exe, &copy).context("could not copy openvault")?;
+        let s = sign::sign(&copy, identity)?;
+        // The agent of the old signature goes away.
+        lock_agents(&person)?;
+        update::install(&copy, &exe)?;
+        lock_agents(&person)?;
+        Ok(s)
+    })();
+    let detail = match &result {
+        Ok(s) => format!("{} (team {})", s.authority, s.team),
+        Err(e) => format!("{e:#}"),
+    };
+    audit::record(
+        &person.home,
+        "sign",
+        &[],
+        result.is_ok(),
+        Some(detail),
+        "cli",
+    )?;
+    let s = result?;
     eprintln!(
         "openvault: signed by {} (team {}). macOS asks once more for each Keychain item: choose Always Allow.",
         s.authority, s.team
@@ -461,12 +517,12 @@ fn cmd_sign(identity: &str) -> Result<i32> {
 }
 
 fn cmd_update(check: bool) -> Result<i32> {
-    let at_terminal = util::stdin_is_tty() && util::stdout_is_tty() && io::stderr().is_terminal();
-    if !check && !at_terminal {
+    if !check && !at_terminal() {
         bail!("only a person at a terminal can update openvault; `openvault update --check` works anywhere");
     }
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let work = update::Workspace::new(&Path::new(&home).join(".cache/openvault"))?;
+    let cache = update::cache_dir()?;
+    let _lock = (!check).then(|| update::exclusive(&cache)).transpose()?;
+    let work = update::Workspace::new(&cache)?;
     let source = update::Source::official();
     let fetched = update::fetch(&source, &work)?;
     println!("installed: {}", update::COMMIT);
@@ -491,61 +547,44 @@ fn cmd_update(check: bool) -> Result<i32> {
     }
 
     let exe = std::env::current_exe()?.canonicalize()?;
-    eprint!("\nBuild this and replace {}? [y/N] ", exe.display());
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    if !answer.trim().eq_ignore_ascii_case("y") {
+    let question = format!("Build this and replace {}?", exe.display());
+    let Some(person) = confirm_replacing(&question)? else {
         eprintln!("openvault: not updated");
         return Ok(1);
-    }
-    // A typed "y" can be faked through a pseudo-terminal; Touch ID cannot.
-    let vault_dir = vault::home_dir()?;
-    let v = vault_dir
-        .join("vault.json")
-        .exists()
-        .then(Vault::open)
-        .transpose()?;
-    if let Some(v) = &v {
-        drop(unlock::value_key(v, true)?);
-    }
-
+    };
     let built = update::build(&source, &work, &fetched)
         .context("not updated; the installed version is unchanged")?;
     if cfg!(target_os = "macos") {
         keep_signature(&exe, &built).context("not updated; the installed version is unchanged")?;
     }
-    // The old session agent only serves the old binary.
-    if let Some(v) = &v {
-        session::lock(v)?;
-    }
+    // The old session agent only serves the old binary. Once more after the swap,
+    // for one that started in between.
+    lock_agents(&person)?;
     update::install(&built, &exe)?;
+    lock_agents(&person)?;
     eprintln!("openvault: updated to {}", update::short(&fetched.head));
-    if let Some(v) = &v {
-        audit::record(
-            &v.home,
-            "update",
-            &[],
-            true,
-            Some(format!("{} -> {}", update::COMMIT, fetched.head)),
-            "cli",
-        )?;
-        // Let the Keychain question come up now, while somebody is here to answer
-        // it, and not in the middle of an agent's next command.
-        if cfg!(target_os = "macos") {
-            eprintln!(
-                "openvault: macOS may ask to let the new version use `openvault.meta`: \
-                 enter your login password and choose Always Allow."
-            );
-            let ok = std::process::Command::new(&exe)
-                .arg("ls")
-                .stdout(std::process::Stdio::null())
-                .status()?
-                .success();
-            if !ok {
-                eprintln!(
-                    "openvault: the new version could not list the vault; run `openvault ls`"
-                );
-            }
+    audit::record(
+        &person.home,
+        "update",
+        &[],
+        true,
+        Some(format!("{} -> {}", update::COMMIT, fetched.head)),
+        "cli",
+    )?;
+    // Let the Keychain question come up now, while somebody is here to answer it,
+    // and not in the middle of an agent's next command.
+    if cfg!(target_os = "macos") && Vault::open().is_ok() {
+        eprintln!(
+            "openvault: macOS may ask to let the new version use `openvault.meta`: \
+             enter your login password and choose Always Allow."
+        );
+        let ok = std::process::Command::new(&exe)
+            .arg("ls")
+            .stdout(std::process::Stdio::null())
+            .status()?
+            .success();
+        if !ok {
+            eprintln!("openvault: the new version could not list the vault; run `openvault ls`");
         }
     }
     eprintln!(

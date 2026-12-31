@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use crate::platform;
 use anyhow::{bail, Context, Result};
 
 /// The same for `openvault` and `ov`, so both reach the same Keychain items.
@@ -25,7 +26,15 @@ pub struct Signature {
 
 fn run(program: &str, args: &[&str], path: Option<&Path>) -> Result<(bool, String)> {
     let mut c = Command::new(program);
-    c.args(args);
+    // The caller's environment has no say: `CODESIGN_ALLOCATE` makes codesign run
+    // a program of the caller's choice, and `HOME` decides which keychains count.
+    c.env_clear()
+        .env("HOME", platform::account_home()?)
+        .env("PATH", "/usr/bin:/bin")
+        .args(args);
+    if let Some(user) = std::env::var_os("USER") {
+        c.env("USER", user);
+    }
     if let Some(p) = path {
         c.arg(p);
     }

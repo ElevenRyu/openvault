@@ -4,6 +4,10 @@
 //! The source is fetched over HTTPS from one fixed URL, checked out at one exact
 //! commit and built on this machine with the committed `Cargo.lock`. Nothing is
 //! installed unless every step succeeds, and the swap is an atomic rename.
+//!
+//! Whoever starts `update` chooses its environment, so none of it decides what
+//! gets built: programs come from fixed places, and git, cargo and rustc see no
+//! configuration of the user's.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,25 +15,22 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
+use crate::platform;
 use crate::util;
+use crate::vault::Vault;
 
 /// The commit this binary was built from, or `unknown`.
 pub const COMMIT: &str = env!("OPENVAULT_COMMIT");
 
 const OFFICIAL_URL: &str = "https://github.com/ElevenRyu/openvault.git";
 
-/// Environment handed to git and cargo. Everything else is dropped, so no
-/// `GIT_*`, `RUSTFLAGS` or `RUSTC_WRAPPER` can change what gets built.
-const KEEP_ENV: &[&str] = &[
-    "PATH",
-    "HOME",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "RUSTUP_TOOLCHAIN",
-    "TMPDIR",
-    "USER",
-    "LANG",
-];
+/// All that git, cargo and the new binary inherit. Everything else is dropped or
+/// set here, so no `PATH`, `HOME`, `CARGO_HOME`, `GIT_*` or `RUSTFLAGS` of the
+/// caller can change what gets built.
+const KEEP_ENV: &[&str] = &["USER", "LANG"];
+
+const GIT: &str = "/usr/bin/git";
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Where updates come from. The command line always uses [`Source::official`];
 /// there is no flag, environment variable or config file that changes it.
@@ -54,8 +55,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Under `parent`, which must not be writable by others: cargo reads
-    /// `.cargo/config.toml` from every directory above the one it builds.
+    /// Under `parent`, which must not be writable by others.
     pub fn new(parent: &Path) -> Result<Self> {
         util::create_private_dir(parent)?;
         let dir = parent.join(format!("update-{}", util::random_hex(8)));
@@ -70,9 +70,60 @@ impl Drop for Workspace {
     }
 }
 
-fn command(program: &str) -> Command {
+/// Where the caches, the lock and the workspaces of `update` and `sign` live.
+pub fn cache_dir() -> Result<PathBuf> {
+    Ok(platform::account_home()?.join(".cache/openvault"))
+}
+
+/// The vault whose Touch ID (or passphrase) proves that a person is here before
+/// the program is replaced: the one in this account's home. `OPENVAULT_HOME` and
+/// `HOME` are not consulted, or whoever starts openvault could point them at an
+/// empty folder, or at a vault of their own.
+pub fn person_vault(account_home: &Path) -> Result<Vault> {
+    let dir = account_home.join(".openvault");
+    Vault::open_at(&dir).with_context(|| {
+        format!(
+            "replacing openvault asks for Touch ID or the passphrase of the vault at {}, \
+             whatever OPENVAULT_HOME says, and it cannot be opened",
+            dir.display()
+        )
+    })
+}
+
+/// Held while the installed programs are being replaced.
+pub fn exclusive(cache: &Path) -> Result<fs::File> {
+    util::create_private_dir(cache)?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join("lock"))?;
+    f.try_lock()
+        .context("another `openvault update` or `openvault sign` is running")?;
+    Ok(f)
+}
+
+/// The directory with `cargo` and `rustc`: rustup's, Homebrew's or the system's.
+/// `PATH` is not searched.
+fn toolchain(account_home: &Path) -> Result<PathBuf> {
+    let dirs = [
+        account_home.join(".cargo/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+    ];
+    dirs.iter()
+        .find(|d| d.join("cargo").is_file() && d.join("rustc").is_file())
+        .cloned()
+        .with_context(|| {
+            let looked: Vec<_> = dirs.iter().map(|d| d.display().to_string()).collect();
+            format!("no cargo and rustc in {}", looked.join(", "))
+        })
+}
+
+fn command(program: &Path) -> Command {
     let mut c = Command::new(program);
-    c.env_clear().stdin(Stdio::null());
+    c.env_clear().stdin(Stdio::null()).env("PATH", SYSTEM_PATH);
     for k in KEEP_ENV {
         if let Some(v) = std::env::var_os(k) {
             c.env(k, v);
@@ -82,8 +133,9 @@ fn command(program: &str) -> Command {
 }
 
 fn git(source: &Source, repo: &Path) -> Command {
-    let mut c = command("git");
+    let mut c = command(Path::new(GIT));
     c.current_dir(repo)
+        .env("HOME", repo)
         // No user or system config: `url.insteadOf` could redirect the fetch.
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -193,24 +245,51 @@ pub fn build(source: &Source, work: &Workspace, fetched: &Fetched) -> Result<Pat
     co.args(["checkout", "--quiet", "--detach", &fetched.head]);
     output(co, "check out the new commit")?;
 
-    let root = work.dir.join("root");
-    let status = command("cargo")
-        .args(["install", "--locked", "--path"])
-        .arg(&fetched.repo)
-        .arg("--root")
-        .arg(&root)
+    // Make the checkout its own workspace: otherwise cargo takes the first
+    // `[workspace]` above it, whose profiles and patches would apply.
+    let manifest = fetched.repo.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).context("the new commit has no Cargo.toml")?;
+    if !text.lines().any(|l| l.trim() == "[workspace]") {
+        text.push_str("\n[workspace]\n");
+        fs::write(&manifest, text)?;
+    }
+
+    let account = platform::account_home()?;
+    let tools = toolchain(&account)?;
+    // Empty, so nothing of the user's `~/.cargo` applies; crates are downloaded
+    // again and checked against `Cargo.lock`.
+    let [home, cargo_home, tmp] = ["home", "cargo", "tmp"].map(|n| work.dir.join(n));
+    for d in [&home, &cargo_home, &tmp] {
+        util::create_private_dir(d)?;
+    }
+    let target = work.dir.join("target");
+    let mut path = tools.clone().into_os_string();
+    path.push(":");
+    path.push(SYSTEM_PATH);
+    let status = command(&tools.join("cargo"))
+        .args(["build", "--release", "--locked", "--bin", "openvault"])
+        .arg("--manifest-path")
+        .arg(&manifest)
         .arg("--target-dir")
-        .arg(work.dir.join("target"))
-        .current_dir(&fetched.repo)
+        .arg(&target)
+        // cargo reads `.cargo/config.toml` from the current directory and every
+        // one above it. Above `/` there is nothing a user could have written.
+        .current_dir("/")
+        .env("PATH", path)
+        .env("HOME", &home)
+        .env("CARGO_HOME", &cargo_home)
+        .env("TMPDIR", &tmp)
+        .env("RUSTUP_HOME", account.join(".rustup"))
+        .env("RUSTC", tools.join("rustc"))
         .env("OPENVAULT_BUILD_COMMIT", &fetched.head)
         .status()
-        .context("could not run cargo (is Rust installed and on PATH?)")?;
+        .context("could not run cargo")?;
     if !status.success() {
         bail!("the build failed");
     }
 
-    let built = root.join("bin").join("openvault");
-    let mut v = command(built.to_str().context("non-UTF-8 build path")?);
+    let built = target.join("release").join("openvault");
+    let mut v = command(&built);
     v.arg("--version");
     let version = output(v, "run the new binary")?;
     if !version.ends_with(&format!("({})", fetched.head)) {
@@ -220,36 +299,37 @@ pub fn build(source: &Source, work: &Workspace, fetched: &Fetched) -> Result<Pat
 }
 
 /// Put `built` in place of the running program `exe`, and of its `ov` / `openvault`
-/// sibling. Both names get the same bytes, hence the same code signature, so
-/// macOS asks about the Keychain once, not once per name.
+/// sibling. With both there, `ov` becomes a link to `openvault`: one rename then
+/// changes both, so an interrupted install cannot leave two versions behind.
 pub fn install(built: &Path, exe: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     let dir = exe.parent().context("the program has no directory")?;
-    let targets: Vec<PathBuf> = ["openvault", "ov"]
-        .iter()
-        .map(|n| dir.join(n))
-        // Replace regular files only: a symlink is somebody's own arrangement.
-        .filter(|p| p == exe || fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
-        .collect();
+    // Replace regular files only: a symlink is somebody's own arrangement.
+    let ours = |p: &Path| p == exe || fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let main = dir.join("openvault");
+    let alias = dir.join("ov");
+    let link = ours(&main) && ours(&alias);
+    let program = if link || ours(&main) { &main } else { exe };
+    let temp = || dir.join(format!(".openvault.update-{}", util::random_hex(8)));
+    let (copy, pointer) = (temp(), temp());
 
-    // Stage every copy before the first rename, so a full disk changes nothing.
-    let mut staged = Vec::new();
+    // Stage everything before the first rename, so a full disk changes nothing.
     let result = (|| -> Result<()> {
-        for target in &targets {
-            let tmp = dir.join(format!(".openvault.update-{}", util::random_hex(8)));
-            staged.push((tmp.clone(), target));
-            fs::copy(built, &tmp)
+        fs::copy(built, &copy).with_context(|| format!("could not write to {}", dir.display()))?;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))?;
+        fs::File::open(&copy)?.sync_all()?;
+        if link {
+            symlink("openvault", &pointer)
                 .with_context(|| format!("could not write to {}", dir.display()))?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-            fs::File::open(&tmp)?.sync_all()?;
+            // The link first: until the next rename, both names are the old one.
+            fs::rename(&pointer, &alias)
+                .with_context(|| format!("could not replace {}", alias.display()))?;
         }
-        for (tmp, target) in &staged {
-            fs::rename(tmp, target)
-                .with_context(|| format!("could not replace {}", target.display()))?;
-        }
+        fs::rename(&copy, program)
+            .with_context(|| format!("could not replace {}", program.display()))?;
         Ok(())
     })();
-    for (tmp, _) in &staged {
+    for tmp in [&copy, &pointer] {
         let _ = fs::remove_file(tmp);
     }
     result
