@@ -188,8 +188,14 @@ the system's `git` and your installed `cargo` and `rustc`.
 | Fail closed | the new binary must run and report that commit; only then a rename replaces the old one, and `ov` is a link to it |
 | Fixed programs | `/usr/bin/git`; `cargo` and `rustc` from `~/.cargo/bin`, Homebrew, `/usr/local/bin` or `/usr/bin`; the caller's `PATH` is not searched |
 | Private build | a 0700 directory under `~/.cache/openvault` with an empty `CARGO_HOME` and `HOME`; nothing else of the environment is passed on; cargo runs from `/` and the checkout is its own workspace, so no user's `.cargo/config.toml`, profile or wrapper applies |
-| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase **of the vault in the account's `~/.openvault`** (not `OPENVAULT_HOME` or `HOME`; without that vault it refuses); `openvault sign` is gated the same way; both are logged; there is no MCP tool |
+| System tools first | the linker and everything else come from `/usr/bin` and `/bin`; the `xcrun` lookup cache is not used |
+| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase **of the vault in the account's `~/.openvault`** (not `OPENVAULT_HOME` or `HOME`; without that vault it refuses); `openvault sign` is gated the same way; both, and failed unlocks, are logged; there is no MCP tool |
 | One at a time | `update` and `sign` take a lock; session agents are stopped before and after the swap |
+
+**The gate needs a vault in `~/.openvault` to mean something.** An account that has none
+(you keep it elsewhere with `OPENVAULT_HOME`, or never ran `openvault init`) is one where
+an agent can create it, with a passphrase it chose, and then pass. `update` still installs
+only the official `main`.
 
 **Not covered.** A stolen GitHub account or a malicious merge ships to you on your next
 update. Protect `main` (2FA, required reviews and checks), and read the listed commits
@@ -198,7 +204,11 @@ only keeps an agent from getting there through openvault's own commands. Such co
 
 - overwrite the installed binary, or `openvault` somewhere else on your `PATH`, directly;
 - replace `cargo` or `rustc` where they live (`~/.cargo/bin` and Homebrew are yours to
-  write), or point rustup's default toolchain (`~/.rustup`) at its own compiler;
+  write), add one earlier in the search order, or point rustup's default toolchain
+  (`~/.rustup`) at its own compiler;
+- put its own `age-plugin-se` on your `PATH`: it cannot unlock without you, but it sees
+  the value key when you do;
+- edit the sources or the built binary under `~/.cache/openvault` during an update;
 - tamper with `~/.openvault`, for example swap in a vault whose passphrase it knows;
 - inject a library (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`) into a build that is not
   signed with `openvault sign`, and so has no hardened runtime.

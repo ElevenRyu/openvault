@@ -445,7 +445,7 @@ fn at_terminal() -> bool {
 /// Proof that a person wants the installed program replaced: a typed `y`, then
 /// Touch ID or the passphrase. A `y` can be faked through a pseudo-terminal; the
 /// other cannot. Returns the vault that asked, for the audit log, or `None` on "no".
-fn confirm_replacing(question: &str) -> Result<Option<Vault>> {
+fn confirm_replacing(op: &str, question: &str) -> Result<Option<Vault>> {
     eprint!("\n{question} [y/N] ");
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -453,7 +453,10 @@ fn confirm_replacing(question: &str) -> Result<Option<Vault>> {
         return Ok(None);
     }
     let v = update::person_vault(&platform::account_home()?)?;
-    drop(unlock::value_key(&v, true)?);
+    if let Err(e) = unlock::value_key(&v, true) {
+        audit::record(&v.home, op, &[], false, Some(format!("{e:#}")), "cli")?;
+        return Err(e);
+    }
     Ok(Some(v))
 }
 
@@ -479,7 +482,7 @@ fn cmd_sign(identity: &str) -> Result<i32> {
     }
     let exe = std::env::current_exe()?.canonicalize()?;
     let question = format!("Sign {} with {identity:?}?", exe.display());
-    let Some(person) = confirm_replacing(&question)? else {
+    let Some(person) = confirm_replacing("sign", &question)? else {
         eprintln!("openvault: not signed");
         return Ok(1);
     };
@@ -548,29 +551,37 @@ fn cmd_update(check: bool) -> Result<i32> {
 
     let exe = std::env::current_exe()?.canonicalize()?;
     let question = format!("Build this and replace {}?", exe.display());
-    let Some(person) = confirm_replacing(&question)? else {
+    let Some(person) = confirm_replacing("update", &question)? else {
         eprintln!("openvault: not updated");
         return Ok(1);
     };
-    let built = update::build(&source, &work, &fetched)
-        .context("not updated; the installed version is unchanged")?;
-    if cfg!(target_os = "macos") {
-        keep_signature(&exe, &built).context("not updated; the installed version is unchanged")?;
+    let result = (|| -> Result<()> {
+        let built = update::build(&source, &work, &fetched)
+            .context("not updated; the installed version is unchanged")?;
+        if cfg!(target_os = "macos") {
+            keep_signature(&exe, &built)
+                .context("not updated; the installed version is unchanged")?;
+        }
+        // The old session agent only serves the old binary. Once more after the
+        // swap, for one that started in between.
+        lock_agents(&person)?;
+        update::install(&built, &exe)?;
+        lock_agents(&person)
+    })();
+    let mut detail = format!("{} -> {}", update::COMMIT, fetched.head);
+    if let Err(e) = &result {
+        detail = format!("{detail}: {e:#}");
     }
-    // The old session agent only serves the old binary. Once more after the swap,
-    // for one that started in between.
-    lock_agents(&person)?;
-    update::install(&built, &exe)?;
-    lock_agents(&person)?;
-    eprintln!("openvault: updated to {}", update::short(&fetched.head));
     audit::record(
         &person.home,
         "update",
         &[],
-        true,
-        Some(format!("{} -> {}", update::COMMIT, fetched.head)),
+        result.is_ok(),
+        Some(detail),
         "cli",
     )?;
+    result?;
+    eprintln!("openvault: updated to {}", update::short(&fetched.head));
     // Let the Keychain question come up now, while somebody is here to answer it,
     // and not in the middle of an agent's next command.
     if cfg!(target_os = "macos") && Vault::open().is_ok() {

@@ -124,9 +124,21 @@ fn toolchain(account_home: &Path) -> Result<PathBuf> {
         })
 }
 
+/// The system's folders first: `cc`, the linker, must not be one that somebody
+/// put next to `cargo`, where the user can write.
+fn build_path(tools: &Path) -> std::ffi::OsString {
+    let mut path = std::ffi::OsString::from(SYSTEM_PATH);
+    path.push(":");
+    path.push(tools);
+    path
+}
+
 fn command(program: &Path) -> Command {
     let mut c = Command::new(program);
     c.env_clear().stdin(Stdio::null()).env("PATH", SYSTEM_PATH);
+    // macOS: `/usr/bin/git` and `cc` are shims that look the real tool up in a
+    // cache the user can write. Look it up again instead.
+    c.env("xcrun_nocache", "1");
     for k in KEEP_ENV {
         if let Some(v) = std::env::var_os(k) {
             c.env(k, v);
@@ -266,9 +278,6 @@ pub fn build(source: &Source, work: &Workspace, fetched: &Fetched) -> Result<Pat
         util::create_private_dir(d)?;
     }
     let target = work.dir.join("target");
-    let mut path = tools.clone().into_os_string();
-    path.push(":");
-    path.push(SYSTEM_PATH);
     let status = command(&tools.join("cargo"))
         .args(["build", "--release", "--locked", "--bin", "openvault"])
         .arg("--manifest-path")
@@ -278,7 +287,7 @@ pub fn build(source: &Source, work: &Workspace, fetched: &Fetched) -> Result<Pat
         // cargo reads `.cargo/config.toml` from the current directory and every
         // one above it. Above `/` there is nothing a user could have written.
         .current_dir("/")
-        .env("PATH", path)
+        .env("PATH", build_path(&tools))
         .env("HOME", &home)
         .env("CARGO_HOME", &cargo_home)
         .env("TMPDIR", &tmp)
@@ -336,4 +345,17 @@ pub fn install(built: &Path, exe: &Path) -> Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_systems_tools_come_before_the_users() {
+        let path = build_path(Path::new("/opt/homebrew/bin"));
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs.first().unwrap(), Path::new("/usr/bin"));
+        assert_eq!(dirs.last().unwrap(), Path::new("/opt/homebrew/bin"));
+    }
 }
