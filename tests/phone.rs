@@ -995,6 +995,48 @@ fn a_push_carries_only_the_request_id_and_a_valid_token() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn repeating_the_test_push_reuses_the_token_until_it_is_old() {
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    apns::set_up(&e, &ph, &s);
+    let again = || {
+        let mut c = e.cmd(false);
+        c.env("OPENVAULT_TEST_APNS", &s.url).args(["phone", "push"]);
+        let mut c = c.spawn().unwrap();
+        while c.try_wait().unwrap().is_none() {
+            ph.try_call(&json!({"op": "pending", "push": apns::address("cc03")}));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (ok, _, err) = finish(c);
+        assert!(ok, "{err}");
+        s.next().headers["authorization"].clone()
+    };
+    let first = again();
+    assert_eq!(again(), first);
+    // 51 minutes later, and with a cached token that makes no sense.
+    let file = e.root.join(format!("v/test-apns-{}.token", ph.vault));
+    let cached = fs::read_to_string(&file).unwrap();
+    let (iat, token) = cached.split_once('\n').unwrap();
+    let old = iat.parse::<u64>().unwrap() - 51 * 60;
+    fs::write(&file, format!("{old}\n{token}")).unwrap();
+    let second = again();
+    assert_ne!(second, first);
+    fs::write(&file, "junk").unwrap();
+    assert_ne!(again(), second);
+
+    // `ov` would store the key where only `ov` can read it.
+    let mut ov = Command::new(env!("CARGO_BIN_EXE_ov"));
+    ov.env_clear().env("OPENVAULT_HOME", e.root.join("v"));
+    ov.env("OPENVAULT_TEST_APNS", &s.url)
+        .args(["phone", "push"]);
+    let o = ov.output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("run `openvault phone push`"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn a_slow_or_refused_push_does_not_affect_the_approval() {
     let e = Env::new(&[("a/one", "value-0001", &[])]);
     let ph = e.enroll();

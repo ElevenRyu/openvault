@@ -1043,6 +1043,11 @@ fn cmd_phone(cmd: PhoneCmd) -> Result<i32> {
             team_id,
             ..
         } => {
+            // What `ov` stores in the Keychain, `openvault` cannot read without asking.
+            let me = std::env::current_exe()?.canonicalize()?;
+            if me.ends_with("ov") {
+                bail!("run `openvault phone push` instead of `ov phone push`");
+            }
             if let (Some(k), Some(kid), Some(team)) = (key, key_id, team_id) {
                 apns::import_key(&v, &k, &kid, &team)?;
                 eprintln!(

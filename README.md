@@ -168,9 +168,7 @@ belong to the same team. Once:
    ```
 
    This puts the key into the login Keychain without showing it, connects the phone and
-   sends a test notification. Then move the file to a safe place or delete it. Use
-   `openvault` here, not `ov`: macOS lets only the program that stored the key read it
-   without asking.
+   sends a test notification. Then move the file to a safe place or delete it.
 
 `openvault phone push` alone connects and tests again (after pairing another phone, say);
 `openvault phone push --off` deletes the key from this Mac. While
@@ -307,7 +305,7 @@ Run the install command again with `--force`, then at the Mac, with the screen u
    `openvault.meta`. Enter your login password and choose **Always Allow**. Until then
    every command, including the MCP server, waits for that answer.
 3. If you use push notifications: run `openvault phone push` and answer the same way for
-   `openvault.apns`. Until then approvals work, but the first push makes macOS ask, and none
+   `openvault.apns` (it may ask twice: the key, and the token made from it). Until then approvals work, but the first push makes macOS ask, and none
    is sent before you answer.
 4. Restart agent sessions that were already running; their MCP servers are still the
    old version.

@@ -248,8 +248,9 @@ a push is displayed as a request or can approve one.
 
 * *Key storage.* The `.p8` key is in the login Keychain, like the metadata key: openvault
   reads it without a prompt, other programs need your permission. macOS recognises the exact
-  binary, so it asks once after each update, and `ov` counts as another program; the agent
-  therefore always runs as `openvault`. Importing replaces the item, so permissions given to
+  binary, so it asks again after each update, and `ov` counts as another program. The agent
+  therefore runs as `openvault` if that is installed next to `ov`, and `ov phone push` is
+  refused. Importing replaces the item, so permissions given to
   an older one do not carry over. It is not a vault secret,
   because reading one needs the very approval that the push is for, and the vault may be
   synced. It is not in the Secure Enclave, which cannot import keys. The key signs a token

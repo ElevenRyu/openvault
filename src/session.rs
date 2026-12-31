@@ -258,20 +258,27 @@ fn ensure_agent(v: &Vault, mk: &MetaKeys) -> Result<Client> {
     bail!("the session agent does not answer")
 }
 
-/// The agent is always `openvault`, also when `ov` starts it: the Keychain tells the
-/// two apart and would ask again for the APNs key.
-fn agent_exe(me: PathBuf) -> PathBuf {
-    let me = me.canonicalize().unwrap_or(me);
+/// The `openvault` installed next to `ov`, if this is `ov`. The Keychain tells the
+/// two apart, so the agent runs as `openvault` whoever starts it. A link to some other
+/// place does not count: `check_server` would refuse that agent.
+fn main_program(me: &Path) -> Option<PathBuf> {
+    let me = me.canonicalize().ok()?;
     let main = me.with_file_name("openvault");
-    if me.ends_with("ov") && main.is_file() {
-        main
-    } else {
-        me
-    }
+    (me.ends_with("ov") && main.canonicalize().ok()? == main).then_some(main)
 }
 
 fn spawn_agent(v: &Vault, mk: &MetaKeys) -> Result<()> {
-    let mut cmd = Command::new(agent_exe(std::env::current_exe()?));
+    let me = std::env::current_exe()?;
+    if let Some(main) = main_program(&me) {
+        if start_agent(&main, v, mk, Duration::from_secs(5)).is_ok() {
+            return Ok(());
+        }
+    }
+    start_agent(&me, v, mk, Duration::MAX)
+}
+
+fn start_agent(exe: &Path, v: &Vault, mk: &MetaKeys, limit: Duration) -> Result<()> {
+    let mut cmd = Command::new(exe);
     // The agent gets a minimal environment: nothing secret, and no agent markers
     // from whoever started it (its audit entries describe the *requester*).
     cmd.env_clear();
@@ -296,16 +303,44 @@ fn spawn_agent(v: &Vault, mk: &MetaKeys) -> Result<()> {
         .process_group(0)
         .spawn()
         .context("could not start the session agent")?;
+    let started = greet_agent(&mut child, exe, v, mk, limit);
+    if started.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    started
+}
+
+fn greet_agent(
+    child: &mut Child,
+    exe: &Path,
+    v: &Vault,
+    mk: &MetaKeys,
+    limit: Duration,
+) -> Result<()> {
+    // A script would run as its interpreter: tell it nothing.
+    #[cfg(target_os = "macos")]
+    if platform::process_path(child.id()).and_then(|p| p.canonicalize().ok())
+        != exe.canonicalize().ok()
+    {
+        bail!("{} is not a program", exe.display());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = exe;
     {
         let mut stdin = child.stdin.take().context("agent stdin")?;
         // Only the metadata key: names, never values.
         let msg = Zeroizing::new(format!("{}\n{}", v.home.display(), *mk.serialize()));
         stdin.write_all(msg.as_bytes())?;
     }
-    let mut ready = String::new();
-    BufReader::new(child.stdout.take().context("agent stdout")?).read_line(&mut ready)?;
-    if ready.trim() != "ready" {
-        let _ = child.wait();
+    let out = child.stdout.take().context("agent stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(out.take(64)).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    if rx.recv_timeout(limit).unwrap_or_default().trim() != "ready" {
         bail!("the session agent failed to start");
     }
     Ok(())
@@ -1585,18 +1620,6 @@ mod tests {
         assert!(st.find("x/y", &q).is_some() && st.find("x/y", &None).is_some());
         st.add("z/z", &Scope::Any, By::Mac, &k, Duration::ZERO);
         assert!(st.find("z/z", &p).is_none(), "expired");
-    }
-
-    #[test]
-    fn ov_starts_the_agent_as_openvault() {
-        let d = tempfile::tempdir().unwrap();
-        let d = d.path().canonicalize().unwrap();
-        let (ov, main) = (d.join("ov"), d.join("openvault"));
-        std::fs::write(&ov, "").unwrap();
-        assert_eq!(agent_exe(ov.clone()), ov);
-        std::fs::write(&main, "").unwrap();
-        assert_eq!(agent_exe(ov), main);
-        assert_eq!(agent_exe(main.clone()), main);
     }
 
     #[test]

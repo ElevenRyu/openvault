@@ -321,3 +321,71 @@ fn replacing_a_value_ends_its_grant() {
     e.add("a/b", "value-0002-longer", &["--force"]);
     run_ok(&e, "a/b").failure();
 }
+
+/// `ov` starts the agent as the `openvault` next to it, and as itself if that is not
+/// possible: whatever that file is, `ov` works.
+#[test]
+fn ov_works_whatever_is_next_to_it() {
+    let real = assert_cmd::cargo::cargo_bin("openvault");
+    let exec = |p: &PathBuf, mode, text: &str| {
+        fs::write(p, text).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for case in [
+        "real",
+        "missing",
+        "link",
+        "not-executable",
+        "fails",
+        "hangs",
+        "wrapper",
+    ] {
+        let e = Env::new();
+        e.add("a/b", "value-0001", &[]);
+        let bin = e.root.canonicalize().unwrap().join("bin");
+        let (ov, main) = (bin.join("ov"), bin.join("openvault"));
+        fs::create_dir(&bin).unwrap();
+        fs::copy(assert_cmd::cargo::cargo_bin("ov"), &ov).unwrap();
+        match case {
+            "real" => drop(fs::copy(&real, &main).unwrap()),
+            "link" => std::os::unix::fs::symlink(&real, &main).unwrap(),
+            "not-executable" => exec(&main, 0o600, "junk"),
+            "fails" => drop(fs::copy("/bin/cat", &main).unwrap()),
+            "hangs" => exec(&main, 0o700, "#!/bin/sh\nexec sleep 60\n"),
+            "wrapper" => {
+                let sh = format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display());
+                exec(&main, 0o700, &sh)
+            }
+            _ => {}
+        }
+        let run = |args: &[&str]| {
+            let mut c = Command::from_std(std::process::Command::new(&ov));
+            c.env_clear()
+                .env("PATH", std::env::var("PATH").unwrap())
+                .env("HOME", &e.root)
+                .env("OPENVAULT_HOME", &e.home)
+                .env("OPENVAULT_RUNTIME_DIR", &e.run)
+                .env("OPENVAULT_META_CACHE", "file")
+                .env("OPENVAULT_PASSPHRASE", PASS)
+                .current_dir(&e.root)
+                .args(args);
+            c.output().unwrap()
+        };
+        let o = run(&["unlock", "--for", "5m"]);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{case}: {err}");
+        let o = run(&["grants"]);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains("a/b"), "{case}: {out}");
+        // On macOS the agent's path is visible: is it the right program?
+        if cfg!(target_os = "macos") {
+            let mut ps = std::process::Command::new("ps");
+            let ps = ps.args(["-axo", "command"]).output().unwrap();
+            let want = if case == "real" { &main } else { &ov };
+            let want = format!("{} __agent", want.display());
+            let ps = String::from_utf8_lossy(&ps.stdout).to_string();
+            assert!(ps.lines().any(|l| l == want), "{case}");
+        }
+        assert!(run(&["lock"]).status.success(), "{case}");
+    }
+}

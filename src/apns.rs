@@ -196,7 +196,8 @@ fn make_token(key: &str, now: u64) -> Result<Zeroizing<String>> {
 /// the Keychain next to the key: Apple rejects providers that renew it too often.
 fn provider_token(v: &Vault, key: &str) -> Result<Zeroizing<String>> {
     let now = util::unix_now();
-    if let Some(s) = keychain::get(v, Slot::Token)? {
+    // One that cannot be read (say, the owner refused) is replaced.
+    if let Some(s) = keychain::get(v, Slot::Token).unwrap_or_default() {
         if let Some((iat, t)) = s.split_once('\n') {
             let age = iat.parse().ok().and_then(|i| now.checked_sub(i));
             if age.is_some_and(|a| a < TOKEN_AGE) {
@@ -296,8 +297,6 @@ pub fn wake(v: &Vault, phone: &str, id: &str, until: u64) -> Result<()> {
 pub fn test(v: &Vault, phone: &str) -> Result<()> {
     let a = address(v, phone).context("the phone is not connected")?;
     let key = keychain::get(v, Slot::Key)?.context("there is no APNs key on this Mac")?;
-    // After an update macOS would ask about the previous version's token as well.
-    keychain::delete(v, Slot::Token)?;
     let p = payload("Notifications from your Mac work.");
     send(v, &key, a, &p, util::unix_now() + 300)
 }
