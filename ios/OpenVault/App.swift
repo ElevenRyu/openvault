@@ -19,7 +19,10 @@ struct OpenVaultApp: App {
                 }
             }
             .tint(.primary)
-            .fullScreenCover(isPresented: $demo) { DemoView { demo = false } }
+            // Never on a paired phone: it would hide real requests.
+            .fullScreenCover(isPresented: .constant(demo && macs.isEmpty)) {
+                DemoView { demo = false }
+            }
             // For the notification extension, also after an update from one Mac.
             .task { macs.forEach(share) }
         }

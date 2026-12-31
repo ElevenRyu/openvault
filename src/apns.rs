@@ -312,6 +312,12 @@ pub fn wake(v: &Vault, phone: &str, tag: &str, id: &str, until: u64) -> Result<(
         return Ok(());
     };
     let Some(key) = key_for(v, &a.env)? else {
+        if has_key(v)? {
+            bail!(
+                "there is no APNs key on this Mac for the app's {} build",
+                a.env
+            );
+        }
         return Ok(());
     };
     let mut p = payload("Your Mac is waiting for your approval.", tag);
