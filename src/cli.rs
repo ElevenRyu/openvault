@@ -453,6 +453,9 @@ fn confirm_replacing(op: &str, question: &str) -> Result<Option<Vault>> {
         return Ok(None);
     }
     let v = update::person_vault(&platform::account_home()?)?;
+    // Logged before the prompt: killing openvault while it waits must leave a trace.
+    let asked = Some("asking for Touch ID or the passphrase".into());
+    audit::record(&v.home, &format!("{op}-ask"), &[], true, asked, "cli")?;
     if let Err(e) = unlock::value_key(&v, true) {
         audit::record(&v.home, op, &[], false, Some(format!("{e:#}")), "cli")?;
         return Err(e);
@@ -496,7 +499,8 @@ fn cmd_sign(identity: &str) -> Result<i32> {
         // The agent of the old signature goes away.
         lock_agents(&person)?;
         update::install(&copy, &exe)?;
-        lock_agents(&person)?;
+        // It is installed: failing to stop an agent now is not a failure to sign.
+        let _ = lock_agents(&person);
         Ok(s)
     })();
     let detail = match &result {
@@ -566,7 +570,9 @@ fn cmd_update(check: bool) -> Result<i32> {
         // swap, for one that started in between.
         lock_agents(&person)?;
         update::install(&built, &exe)?;
-        lock_agents(&person)
+        // It is installed: failing to stop an agent now is not a failed update.
+        let _ = lock_agents(&person);
+        Ok(())
     })();
     let mut detail = format!("{} -> {}", update::COMMIT, fetched.head);
     if let Err(e) = &result {

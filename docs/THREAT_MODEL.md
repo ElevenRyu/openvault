@@ -195,7 +195,8 @@ the system's `git` and your installed `cargo` and `rustc`.
 **The gate needs a vault in `~/.openvault` to mean something.** An account that has none
 (you keep it elsewhere with `OPENVAULT_HOME`, or never ran `openvault init`) is one where
 an agent can create it, with a passphrase it chose, and then pass. `update` still installs
-only the official `main`.
+only the official `main`; `sign` signs with a certificate of your Keychain that the agent
+picks.
 
 **Not covered.** A stolen GitHub account or a malicious merge ships to you on your next
 update. Protect `main` (2FA, required reviews and checks), and read the listed commits
