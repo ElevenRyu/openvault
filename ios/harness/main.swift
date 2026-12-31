@@ -23,6 +23,8 @@ func next() async throws -> String {
 }
 
 func run(_ cmd: [String]) async throws -> String {
+    if cmd[0] == "tag" { return pairing.tag }
+    if cmd[0] == "name" { return Pairing.label(pairing.name) ?? "" }
     if cmd[0] == "pair" {
         let (s, k) = (signKey.publicKey.x963Representation, sealKey.publicKey.x963Representation)
         let r = try await Transport.call(

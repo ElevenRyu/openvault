@@ -4,23 +4,48 @@ import UserNotifications
 @main
 struct OpenVaultApp: App {
     @UIApplicationDelegateAdaptor private var delegate: AppDelegate
-    @State private var enrollment = Enrollment.load()
+    @State private var macs = Enrollment.loadAll()
 
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                if let e = enrollment {
-                    RequestsView(enrollment: e) {
-                        Push.shared.stop()
-                        Enrollment.delete()
-                        enrollment = nil
-                    }
+                if macs.isEmpty {
+                    PairView(paired: macs) { add($0) }
                 } else {
-                    PairView { enrollment = $0 }
+                    RequestsView(macs: macs, add: add, rename: rename, remove: remove)
                 }
             }
             .tint(.primary)
+            // For the notification extension, also after an update from one Mac.
+            .task { macs.forEach(share) }
         }
+    }
+
+    private func share(_ e: Enrollment) { MacNames.set(e.name, tag: e.pairing.tag) }
+
+    private func add(_ e: Enrollment) {
+        if let i = macs.firstIndex(where: { $0.id == e.id }) {
+            MacNames.delete(tag: macs[i].pairing.tag)
+            macs[i] = e
+        } else {
+            macs.append(e)
+        }
+        share(e)
+    }
+
+    private func rename(_ e: Enrollment) {
+        guard let i = macs.firstIndex(where: { $0.id == e.id }) else { return }
+        // Keeping the old name is better than showing one that will not last.
+        guard (try? e.save()) != nil else { return }
+        macs[i] = e
+        share(e)
+    }
+
+    private func remove(_ e: Enrollment) {
+        e.delete()
+        MacNames.delete(tag: e.pairing.tag)
+        macs.removeAll { $0.id == e.id }
+        if macs.isEmpty { Push.shared.stop() }
     }
 }
 
@@ -28,7 +53,9 @@ struct Waiting: Identifiable {
     let request: ApprovalRequest
     /// The exact string from the Mac: this is what gets signed.
     let text: String
-    var id: String { request.id }
+    /// The Mac it came from, over its own channel: only that one gets the answer.
+    let mac: String
+    var id: String { "\(mac)/\(request.id)" }
 }
 
 enum Notice: Equatable {
@@ -40,8 +67,10 @@ enum Notice: Equatable {
 }
 
 struct RequestsView: View {
-    let enrollment: Enrollment
-    let unpair: () -> Void
+    let macs: [Enrollment]
+    let add: (Enrollment) -> Void
+    let rename: (Enrollment) -> Void
+    let remove: (Enrollment) -> Void
     @Environment(\.scenePhase) private var phase
     @State private var waiting: [Waiting] = []
     /// The request on screen. It stays there while it waits, whatever else arrives.
@@ -49,7 +78,9 @@ struct RequestsView: View {
     /// A refresh that was already under way must not bring these back.
     @State private var answered: Set<String> = []
     @State private var notice: Notice?
-    @State private var confirmUnpair = false
+    /// Macs whose last answer had a request that is not valid.
+    @State private var invalid: Set<String> = []
+    @State private var managing = false
     /// Polls without an answer from the Mac since a notification was tapped.
     @State private var silent = 0
     private var push: Push { .shared }
@@ -61,7 +92,7 @@ struct RequestsView: View {
                 searching.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
             } else if let i = waiting.firstIndex(where: { $0.id == current }) {
                 RequestView(
-                    waiting: waiting[i], position: (i + 1, waiting.count),
+                    waiting: waiting[i], mac: name(waiting[i].mac), position: (i + 1, waiting.count),
                     warning: warning(for: waiting[i].id), next: next, answer: answer
                 )
                 .id(waiting[i].id)
@@ -72,25 +103,24 @@ struct RequestsView: View {
         .navigationTitle("OpenVault")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Menu("More", systemImage: "ellipsis") {
-                Button("Unpair this phone", systemImage: "iphone.slash", role: .destructive) {
-                    confirmUnpair = true
-                }
-            }
+            Button("Macs", systemImage: "laptopcomputer") { managing = true }
         }
-        .confirmationDialog(
-            "Unpair this phone?", isPresented: $confirmUnpair, titleVisibility: .visible
-        ) {
-            Button("Unpair", role: .destructive, action: unpair)
-        } message: {
-            Text("Also run “openvault phone remove” on the Mac.")
+        .sheet(isPresented: $managing) {
+            MacsView(macs: macs, add: add, rename: rename, remove: remove)
         }
         .onChange(of: push.opened) { silent = 0 }
-        .task(id: phase) {
+        .onChange(of: macs.map(\.id)) {
+            let known = Set(macs.map(\.id))
+            waiting.removeAll { !known.contains($0.mac) }
+            invalid.formIntersection(known)
+        }
+        // Each Mac is asked on its own, so one that is away does not hold up another.
+        .task(id: Poll(phase: phase, macs: macs.map { $0.id + $0.pairing.key })) {
             // An old result or request says nothing about now.
             if phase == .background {
                 if notice == .approved || notice == .denied || notice == .gone { notice = nil }
                 waiting = []
+                invalid = []
                 // Not a fresh one: the app may be starting because of that tap.
                 if silent >= 3 { push.opened = nil }
             }
@@ -98,11 +128,32 @@ struct RequestsView: View {
                 UNUserNotificationCenter.current().removeAllDeliveredNotifications()
                 if push.address == nil { await push.registerIfAllowed() }
             }
-            while phase == .active, !Task.isCancelled {
-                await refresh()
-                try? await Task.sleep(for: .seconds(2))
+            guard phase == .active else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for mac in macs {
+                    group.addTask { @MainActor in
+                        while !Task.isCancelled {
+                            await refresh(mac)
+                            try? await Task.sleep(for: .seconds(2))
+                        }
+                    }
+                }
             }
         }
+    }
+
+    private struct Poll: Equatable {
+        let phase: ScenePhase
+        let macs: [String]
+    }
+
+    private func name(_ id: String) -> String {
+        macs.first { $0.id == id }?.name ?? "removed Mac"
+    }
+
+    /// The Mac of the tapped notification, if it says one.
+    private var target: Enrollment? {
+        macs.first { $0.pairing.tag == push.opened?.mac }
     }
 
     @ViewBuilder private var idle: some View {
@@ -111,14 +162,14 @@ struct RequestsView: View {
             Status(
                 title: "Nothing to approve",
                 detail:
-                    "Requests from your Mac appear here while this app is open. Tailscale must be on."
+                    "Requests from your \(macs.count == 1 ? "Mac" : "Macs") appear here while this app is open. Tailscale must be on."
             ) { Mark().aspectRatio(1, contentMode: .fit) }
         case .approved:
             Status(title: "Approved", detail: nil) { symbol("checkmark.circle", .green) }
         case .denied:
             Status(title: "Denied", detail: nil) { symbol("xmark.circle", .red) }
         case .invalid:
-            Status(title: "Invalid request", detail: Self.invalidText) {
+            Status(title: "Invalid request", detail: invalidText) {
                 symbol("exclamationmark.circle", .orange)
             }
         case .gone:
@@ -134,10 +185,10 @@ struct RequestsView: View {
 
     @ViewBuilder private var searching: some View {
         if silent < 3 {
-            ProgressView("Asking your Mac…")
+            ProgressView("Asking \(target?.name ?? "your Mac")…")
         } else {
             Status(
-                title: "Your Mac does not answer",
+                title: "\(target?.name ?? "Your Mac") does not answer",
                 detail:
                     "The request was probably answered or has expired. If not, check that Tailscale is on. Still trying."
             ) { symbol("clock.badge.questionmark", .secondary) }
@@ -148,14 +199,16 @@ struct RequestsView: View {
         Image(systemName: name).font(.system(size: 64, weight: .thin)).foregroundStyle(color)
     }
 
-    private static let invalidText =
-        "Your Mac sent a request that is not valid. It cannot be approved."
+    private var invalidText: String {
+        let who = invalid.map(name).sorted().joined(separator: ", ")
+        return "\(who.isEmpty ? "Your Mac" : who) sent a request that is not valid. It cannot be approved."
+    }
 
     private static let goneText = "This request was answered, cancelled or has expired."
 
     private func warning(for id: String) -> String? {
+        if !invalid.isEmpty { return invalidText }
         switch notice {
-        case .invalid: return Self.invalidText
         case .gone: return "The request you opened is not waiting any more. This is another one."
         case .failed(let text, let request) where request == nil || request == id: return text
         default: return nil
@@ -167,64 +220,88 @@ struct RequestsView: View {
         current = waiting[(i + 1) % waiting.count].id
     }
 
+    /// Requests keep their place; new ones go to the end.
     private func show(_ list: [Waiting]) {
         waiting = list
         if !list.contains(where: { $0.id == current }) { current = list.first?.id }
     }
 
-    private func refresh() async {
+    private func refresh(_ mac: Enrollment) async {
+        // A tag for a Mac that was removed from this phone.
+        if let tag = push.opened?.mac, !macs.contains(where: { $0.pairing.tag == tag }) {
+            notice = .gone
+            push.opened = nil
+        }
         // The Mac only listens while something is waiting, so no answer means nothing to do.
         var ask: [String: Any] = ["op": "pending"]
         ask["push"] = push.address
         let opened = push.opened
-        let r = try? await Transport.call(ask, enrollment.pairing)
+        let r = try? await Transport.call(ask, mac.pairing)
         // The app was suspended meanwhile: this answer may be old.
         if Task.isCancelled { return }
         let texts = r?["requests"] as? [String] ?? []
         let valid = texts.compactMap { t in
-            (try? ApprovalRequest.parse(t, for: enrollment.pairing)).map {
-                Waiting(request: $0, text: t)
+            (try? ApprovalRequest.parse(t, for: mac.pairing)).map {
+                Waiting(request: $0, text: t, mac: mac.id)
             }
         }
         let before = Set(waiting.map(\.id))
-        show(valid.filter { !answered.contains($0.id) })
+        let fresh = valid.filter { !answered.contains($0.id) }
+        var list = waiting.compactMap { w in
+            w.mac == mac.id ? fresh.first { $0.id == w.id } : w
+        }
+        list += fresh.filter { !before.contains($0.id) }
+        show(list)
         if valid.count < texts.count {
-            notice = .invalid
-        } else if notice == .invalid {
-            if !waiting.isEmpty { notice = nil }
+            invalid.insert(mac.id)
+            if waiting.isEmpty { notice = .invalid }
         } else {
+            // A Mac that does not answer says nothing about what it sent before.
+            if r != nil { invalid.remove(mac.id) }
             switch notice {
+            case .invalid:
+                if invalid.isEmpty { notice = nil }
             case .failed, .gone:
                 // Keep the reason readable until there is something new to decide.
                 if waiting.contains(where: { !before.contains($0.id) }) { notice = nil }
             default: if !waiting.isEmpty { notice = nil }
             }
         }
-        if let id = opened, id == push.opened {
+        if let tap = opened, tap == push.opened, tap.mac == nil || tap.mac == mac.pairing.tag {
             silent = r == nil ? silent + 1 : 0
-            if waiting.contains(where: { $0.id == id }) {
-                current = id
+            if let w = waiting.first(where: { $0.mac == mac.id && $0.request.id == tap.request }) {
+                current = w.id
                 push.opened = nil
-            } else if r != nil {
+            } else if r != nil, tap.mac != nil {
                 if notice != .invalid { notice = .gone }
                 push.opened = nil
             }
+        }
+        // Only for a pairing made without a name. A Mac cannot rename itself later,
+        // and so cannot start to look like another one of yours.
+        if let said = Pairing.label(r?["name"] as? String),
+            var now = macs.first(where: { $0.id == mac.id }),
+            now.reported == nil, Pairing.label(now.pairing.name) == nil
+        {
+            now.reported = said
+            rename(now)
         }
         if r?["push"] as? Bool == true, push.address == nil { await push.enable() }
     }
 
     private func answer(_ w: Waiting, _ ttl: UInt32?) async {
+        guard let mac = macs.first(where: { $0.id == w.mac }) else { return }
         do {
             let msg: [String: Any]
             if let ttl {
                 let names = w.request.items.map(\.name).joined(separator: ", ")
-                msg = try await enrollment.approve(
+                msg = try await mac.approve(
                     w.request, text: w.text, ttl: ttl,
-                    reason: "Approve \(names) — \(windowText(ttl))")
+                    reason: "Approve \(names) on \(mac.name) — \(windowText(ttl))")
             } else {
-                msg = ["op": "deny", "id": w.id]
+                msg = ["op": "deny", "id": w.request.id]
             }
-            let r = try await Transport.call(msg, enrollment.pairing)
+            let r = try await Transport.call(msg, mac.pairing)
             answered.insert(w.id)
             show(waiting.filter { $0.id != w.id })
             if r["ok"] as? Bool == true {
@@ -251,6 +328,7 @@ func windowText(_ s: UInt32) -> String {
 
 struct RequestView: View {
     let waiting: Waiting
+    let mac: String
     let position: (Int, Int)
     let warning: String?
     let next: () -> Void
@@ -262,10 +340,12 @@ struct RequestView: View {
     @State private var armed = false
 
     init(
-        waiting: Waiting, position: (Int, Int), warning: String?, next: @escaping () -> Void,
+        waiting: Waiting, mac: String, position: (Int, Int), warning: String?,
+        next: @escaping () -> Void,
         answer: @escaping (Waiting, UInt32?) async -> Void
     ) {
         self.waiting = waiting
+        self.mac = mac
         self.position = position
         self.warning = warning
         self.next = next
@@ -296,9 +376,17 @@ struct RequestView: View {
                         .font(.subheadline).foregroundStyle(.orange)
                         .accessibilityIdentifier("message")
                 }
-                Text(r.items.count == 1 ? "Use this secret?" : "Use these \(r.items.count) secrets?")
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(mac, systemImage: "laptopcomputer")
+                        .font(.headline)
+                        .accessibilityIdentifier("mac")
+                    Text(
+                        r.items.count == 1
+                            ? "Use this secret?" : "Use these \(r.items.count) secrets?"
+                    )
                     .font(.title.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
+                }
                 items
                 VStack(alignment: .leading, spacing: 16) {
                     fact("Project", r.project ?? "none")

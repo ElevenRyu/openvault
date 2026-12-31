@@ -4,5 +4,11 @@
 <dict>
 	<key>aps-environment</key>
 	<string>development</string>
+	<!-- The first one is the default, where the pairings are: the app alone. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(OPENVAULT_ID)</string>
+		<string>$(AppIdentifierPrefix)$(OPENVAULT_ID).shared</string>
+	</array>
 </dict>
 </plist>

@@ -2,7 +2,10 @@ import AVFoundation
 import SwiftUI
 
 struct PairView: View {
+    /// The Macs that are paired already. Only the same address is replaced.
+    let paired: [Enrollment]
     let done: (Enrollment) -> Void
+    var cancel: (() -> Void)? = nil
     @State private var scanning = false
     @State private var pasting = false
     @State private var busy = false
@@ -31,7 +34,7 @@ struct PairView: View {
         Page {
             VStack(alignment: .leading, spacing: 24) {
                 Mark().frame(width: 56, height: 56).padding(.top, 32).accessibilityHidden(true)
-                title("Pair with your Mac")
+                title(paired.isEmpty ? "Pair with your Mac" : "Add a Mac")
                 VStack(alignment: .leading, spacing: 16) {
                     step(1, Text("Turn on Tailscale on both devices."))
                     step(2, Text("In Terminal on your Mac, run"), code: "openvault phone enroll")
@@ -58,6 +61,9 @@ struct PairView: View {
                     .buttonStyle(PrimaryButton()).disabled(busy)
                 Button("Paste pairing text") { pasting = true }.buttonStyle(SecondaryButton())
             }
+            if let cancel {
+                Button("Cancel", action: cancel).buttonStyle(SecondaryButton())
+            }
         }
     }
 
@@ -71,20 +77,33 @@ struct PairView: View {
                     .lineLimit(1).minimumScaleFactor(0.4)
                     .accessibilityIdentifier("code")
                     .panel()
+                if let old = replaced(by: enrollment) {
+                    Text("This replaces the pairing with \(old.name), which has the same address.")
+                        .font(.subheadline).foregroundStyle(.orange)
+                }
                 errorText
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } actions: {
             Button("The codes are the same") {
                 do {
-                    try enrollment.save()
-                    done(enrollment)
+                    var e = enrollment
+                    if let old = replaced(by: e) {
+                        e.id = old.id
+                        e.custom = old.custom
+                    }
+                    try e.save()
+                    done(e)
                 } catch { fail(error) }
             }
             .buttonStyle(PrimaryButton())
             Button("Different — cancel", role: .destructive) { candidate = nil }
                 .buttonStyle(SecondaryButton())
         }
+    }
+
+    private func replaced(by e: Enrollment) -> Enrollment? {
+        paired.first { $0.pairing.addr == e.pairing.addr }
     }
 
     private func title(_ s: String) -> some View {

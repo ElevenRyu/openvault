@@ -25,6 +25,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret;
@@ -540,7 +541,31 @@ pub fn pairing_code(pair_key: &str, p: &Paired) -> String {
 }
 
 pub fn pairing_link(vault_id: &str, addr: &SocketAddr, pair_key: &str) -> String {
-    json!({"v": 1, "vault": vault_id, "addr": addr.to_string(), "key": pair_key}).to_string()
+    json!({"v": 1, "vault": vault_id, "addr": addr.to_string(), "key": pair_key,
+        "name": computer_name()})
+    .to_string()
+}
+
+/// What the owner calls this Mac, so a phone paired with several can tell them apart.
+pub fn computer_name() -> &'static str {
+    // The app asks every two seconds while a request waits.
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let out = |bin: &str, args: &[&str]| {
+            let o = std::process::Command::new(bin).args(args).output().ok()?;
+            let name = clean_label(String::from_utf8_lossy(&o.stdout).trim(), 40);
+            (o.status.success() && !name.is_empty()).then_some(name)
+        };
+        out("/usr/sbin/scutil", &["--get", "ComputerName"])
+            .or_else(|| out("hostname", &[]))
+            .unwrap_or_default()
+    })
+}
+
+/// Names this pairing in a push, so the app knows which of its Macs rang without
+/// Apple learning a name. The app computes the same from the pairing key.
+pub fn push_tag(pair_key: &str) -> String {
+    util::sha256_hex(format!("openvault-push-tag-v1\n{pair_key}").as_bytes())[..16].to_string()
 }
 
 pub fn render_qr(text: &str) -> Result<String> {

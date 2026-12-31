@@ -41,41 +41,77 @@ struct PhoneKeys {
     }
 }
 
-/// Everything this app remembers: one Keychain item.
-struct Enrollment: Codable {
+/// One paired Mac: its pairing and the keys made for it. Each Mac has its own
+/// Keychain item.
+struct Enrollment: Codable, Identifiable {
     let pairing: Pairing
     let sign: Data
     let seal: Data
+    /// What the Mac calls itself, and what the owner calls it here.
+    var reported: String?
+    var custom: String?
+    /// The Keychain account. "mac" is the item of the versions that knew one Mac.
+    var id = UUID().uuidString
 
-    private static let query: [CFString: Any] = [
+    private enum CodingKeys: String, CodingKey {
+        case pairing, sign, seal, reported, custom
+    }
+
+    var name: String {
+        custom ?? reported ?? Pairing.label(pairing.name) ?? "Mac at \(pairing.host)"
+    }
+
+    private static let service: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword,
         kSecAttrService: "openvault.enrollment",
-        kSecAttrAccount: "mac",
     ]
 
+    private var query: [CFString: Any] {
+        var q = Self.service
+        q[kSecAttrAccount] = id
+        return q
+    }
+
+    /// Adds this Mac, or rewrites its own item. Other Macs are not touched.
     func save() throws {
-        Self.delete()
-        var q = Self.query
-        q[kSecAttrAccessible] = kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
-        q[kSecValueData] = try JSONEncoder().encode(self)
-        let st = SecItemAdd(q as CFDictionary, nil)
+        let data = try JSONEncoder().encode(self)
+        var st = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
+        if st == errSecItemNotFound {
+            var q = query
+            q[kSecAttrAccessible] = kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
+            q[kSecValueData] = data
+            st = SecItemAdd(q as CFDictionary, nil)
+        }
         guard st == errSecSuccess else {
             throw ProtocolError(
                 "Could not save the pairing (\(st)). The phone needs a passcode.")
         }
     }
 
-    static func load() -> Enrollment? {
-        var q = query
+    /// In the order they were paired.
+    static func loadAll() -> [Enrollment] {
+        var q = service
+        q[kSecMatchLimit] = kSecMatchLimitAll
+        q[kSecReturnAttributes] = true
         q[kSecReturnData] = true
         var out: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-            let d = out as? Data
-        else { return nil }
-        return try? JSONDecoder().decode(Enrollment.self, from: d)
+            let items = out as? [[String: Any]]
+        else { return [] }
+        let date = { (i: [String: Any]) in
+            i[kSecAttrCreationDate as String] as? Date ?? .distantPast
+        }
+        return items.sorted { date($0) < date($1) }.compactMap { i in
+            guard let account = i[kSecAttrAccount as String] as? String,
+                let d = i[kSecValueData as String] as? Data,
+                var e = try? JSONDecoder().decode(Enrollment.self, from: d)
+            else { return nil }
+            e.id = account
+            return e
+        }
     }
 
-    static func delete() { SecItemDelete(query as CFDictionary) }
+    func delete() { SecItemDelete(query as CFDictionary) }
 
     /// Face ID, then the approval message. The authenticated context lives for
     /// this one call only, so every approval needs a new Face ID.

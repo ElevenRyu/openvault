@@ -4,12 +4,18 @@
 import SwiftUI
 import UserNotifications
 
+struct Tapped: Equatable {
+    let request: String
+    /// Says which Mac it came from (`Pairing.tag`).
+    let mac: String?
+}
+
 @MainActor @Observable final class Push {
     static let shared = Push()
     /// Where Apple reaches this app. Asked for at every launch, never stored.
     var address: [String: String]?
     /// The request of the notification that was tapped, until it is found or gone.
-    var opened: String?
+    var opened: Tapped?
 
     /// Only if the owner allowed notifications before.
     func registerIfAllowed() async {
@@ -69,9 +75,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
         withCompletionHandler done: @escaping () -> Void
     ) {
-        let id = r.notification.request.content.userInfo["id"] as? String
+        let info = r.notification.request.content.userInfo
+        let tapped = (info["id"] as? String).map { Tapped(request: $0, mac: info["mac"] as? String) }
         // Always called on the main thread.
-        MainActor.assumeIsolated { Push.shared.opened = id }
+        MainActor.assumeIsolated { Push.shared.opened = tapped }
         done()
     }
 }

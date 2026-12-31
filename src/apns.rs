@@ -281,29 +281,31 @@ pub fn status(v: &Vault, phone: &str) -> Result<&'static str> {
 
 /// Ring the phone for request `id`, which waits until `until`. Does nothing if
 /// push was not set up.
-pub fn wake(v: &Vault, phone: &str, id: &str, until: u64) -> Result<()> {
+pub fn wake(v: &Vault, phone: &str, tag: &str, id: &str, until: u64) -> Result<()> {
     let Some(a) = address(v, phone) else {
         return Ok(());
     };
     let Some(key) = keychain::get(v, Slot::Key)? else {
         return Ok(());
     };
-    let mut p = payload("Your Mac is waiting for your approval.");
+    let mut p = payload("Your Mac is waiting for your approval.", tag);
     p["id"] = json!(id);
     send(v, &key, a, &p, until)
 }
 
 /// A notification that says it is only a test.
-pub fn test(v: &Vault, phone: &str) -> Result<()> {
+pub fn test(v: &Vault, phone: &str, tag: &str) -> Result<()> {
     let a = address(v, phone).context("the phone is not connected")?;
     let key = keychain::get(v, Slot::Key)?.context("there is no APNs key on this Mac")?;
-    let p = payload("Notifications from your Mac work.");
+    let p = payload("Notifications from your Mac work.", tag);
     send(v, &key, a, &p, util::unix_now() + 300)
 }
 
-/// All that Apple ever sees: a fixed text.
-fn payload(body: &str) -> Value {
-    json!({"aps": {"alert": {"title": "OpenVault", "body": body}, "sound": "default"}})
+/// All that Apple ever sees: a fixed text and which pairing rang. `mutable-content`
+/// lets the app's extension add the Mac's name on the phone.
+fn payload(body: &str, tag: &str) -> Value {
+    json!({"aps": {"alert": {"title": "OpenVault", "body": body}, "sound": "default",
+        "mutable-content": 1}, "mac": tag})
 }
 
 fn send(v: &Vault, key: &str, a: Address, payload: &Value, until: u64) -> Result<()> {

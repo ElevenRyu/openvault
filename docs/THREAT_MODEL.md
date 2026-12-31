@@ -207,7 +207,11 @@ Tests: `tests/session.rs`, `session::tests`.
 
 ## Approval from the iPhone (Face ID)
 
-`openvault phone enroll` pairs one iPhone running the app in `ios/`. From then on
+`openvault phone enroll` pairs one iPhone running the app in `ios/`; that iPhone can be
+paired with several Macs, each with its own Secure Enclave keys, pairing key and address.
+An answer is signed with the keys of the Mac that asked and sent only to it. The app names
+a Mac as it called itself at pairing, or as you rename it, so a Mac cannot later pose as
+another one. From then on
 a request that is not covered by a grant goes to the phone (and, if someone could
 be at the Mac, to Touch ID at the same time; the first answer wins).
 
@@ -242,7 +246,7 @@ a push is displayed as a request or can approve one.
 
 | Question | Answer | Test |
 |---|---|---|
-| What does Apple see? | a fixed text, a random request id, when it expires, the app's bundle id, the phone's push address and the time; this Mac's public IP address; the version of `curl` (User-Agent); your key id and team id (in the token). No names, project, command or requester | `a_push_carries_only_the_request_id_and_a_valid_token` |
+| What does Apple see? | a fixed text, a random request id, a tag that stays the same for one pairing (a hash of its pairing key), when it expires, the app's bundle id, the phone's push address and the time; this Mac's public IP address; the version of `curl` (User-Agent); your key id and team id (in the token). No names, project, command or requester | `a_push_carries_only_the_request_id_and_a_valid_token` |
 | Can a push hold up or weaken an approval? | no: it is sent on its own thread, with a time limit, after the request is already available to the phone. Failures only go to the audit log | `a_slow_or_refused_push_does_not_affect_the_approval` |
 | Who can change where pushes go? | the phone's address arrives with the app's messages, sealed with the pairing key, and is tied to the paired phone's signing key. Unpairing deletes it; one that Apple reports as gone is dropped | `the_push_address_follows_the_pairing` |
 

@@ -145,8 +145,10 @@ No approval goes through a server: the phone talks to the Mac's Tailscale addres
 while a request is waiting. Approvals are cryptographically bound to one request, and
 values never leave the Mac. [How and why](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id).
 
-The app remembers one Mac. Each Mac is paired on its own, so pairing a second Mac
-replaces the first one in the app. Then run `openvault phone remove` on the first.
+One iPhone can be paired with several Macs: run `openvault phone enroll` on each and add it
+under *Macs* in the app. Every Mac gets its own keys, and requests and notifications say
+which Mac they are from. To remove one, remove it in the app and run `openvault phone remove`
+on that Mac.
 
 ### Push notifications
 
@@ -176,7 +178,8 @@ belong to the same team. Once:
 phone; they do when it ends. A push that fails never holds up an approval; the reason is in
 `openvault audit`.
 
-Apple sees a fixed text and a random request id, and [what any sender
+Apple sees a fixed text, a random request id and a tag for the pairing (the app turns it
+into the Mac's name on the phone), and [what any sender
 shows](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id): no names, project, command or
 requester.
 The Mac where the request was made sends the push, and only if it has the key and is paired

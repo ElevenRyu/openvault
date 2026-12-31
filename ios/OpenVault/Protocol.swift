@@ -16,6 +16,28 @@ struct Pairing: Codable, Equatable {
     let vault: String
     let addr: String
     let key: String
+    /// What the Mac calls itself. Older versions of openvault do not say.
+    let name: String?
+
+    /// The address without the port.
+    var host: String {
+        String(addr[..<(addr.lastIndex(of: ":") ?? addr.endIndex)])
+    }
+
+    /// Names this pairing in a push (`push_tag` in src/phone.rs).
+    var tag: String {
+        String(Data(SHA256.hash(data: Data("openvault-push-tag-v1\n\(key)".utf8))).hex.prefix(16))
+    }
+
+    /// A name from a Mac or a text field, fit to be shown.
+    static func label(_ s: String?) -> String? {
+        let printable = (s ?? "").unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        }
+        let t = String(String.UnicodeScalarView(printable.prefix(40)))
+            .trimmingCharacters(in: .whitespaces)
+        return t.isEmpty ? nil : t
+    }
 
     static func parse(_ text: String) throws -> Pairing {
         guard let p = try? JSONDecoder().decode(Pairing.self, from: Data(text.utf8)),

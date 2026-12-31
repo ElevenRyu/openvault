@@ -1412,10 +1412,11 @@ fn notify(a: &Arc<Agent>, rec: &phone::Record, seen: &mut std::collections::Hash
     }
     let Some((id, deadline)) = fresh else { return };
     let (agent, phone) = (Arc::clone(a), rec.sign_pk.clone());
+    let tag = phone::push_tag(&rec.pair_key);
     std::thread::spawn(move || {
         let left = deadline.saturating_duration_since(Instant::now());
         let until = util::unix_now() + left.as_secs();
-        if let Err(e) = apns::wake(&agent.v, &phone, &id, until) {
+        if let Err(e) = apns::wake(&agent.v, &phone, &tag, &id, until) {
             agent.audit("push", &[], false, format!("{e:#}"));
         }
     });
@@ -1447,7 +1448,8 @@ fn from_phone(a: &Agent, rec: &phone::Record, m: &Value) -> Value {
                 .pending
                 .iter()
                 .filter(|p| p.outcome.is_none() && Instant::now() < p.deadline);
-            json!({"ok": true, "requests": open.map(|p| &p.request).collect::<Vec<_>>()})
+            let requests = open.map(|p| &p.request).collect::<Vec<_>>();
+            json!({"ok": true, "requests": requests, "name": phone::computer_name()})
         }
         Some("deny") => {
             let mut st = a.state();

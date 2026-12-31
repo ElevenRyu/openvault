@@ -747,6 +747,14 @@ fn the_ios_app_code_speaks_the_same_protocol() {
         from.read_line(&mut l).unwrap();
         l.trim().to_string()
     };
+    // The app and the Mac derive the same push tag, and the link names the Mac.
+    let l: Value = serde_json::from_str(link.trim()).unwrap();
+    let h = Sha256::digest(format!(
+        "openvault-push-tag-v1\n{}",
+        l["key"].as_str().unwrap()
+    ));
+    assert_eq!(say("tag"), hex(&h[..8]));
+    assert_eq!(say("name"), l["name"].as_str().unwrap());
     let code = say("pair");
     en.stdin.take().unwrap().write_all(b"yes\n").unwrap();
     let mut rest = String::new();
@@ -926,6 +934,13 @@ mod apns {
     }
 }
 
+/// What the app derives from its pairing key, to know which Mac rang.
+#[cfg(target_os = "macos")]
+fn tag(ph: &Phone) -> String {
+    let h = Sha256::digest(format!("openvault-push-tag-v1\n{}", ph.pair_key));
+    hex(&h[..8])
+}
+
 #[cfg(target_os = "macos")]
 fn unb64(s: &str) -> Vec<u8> {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -958,7 +973,7 @@ fn a_push_carries_only_the_request_id_and_a_valid_token() {
     assert_eq!(
         p.body,
         json!({"aps": {"alert": {"title": "OpenVault", "body": "Your Mac is waiting for your approval."},
-            "sound": "default"}, "id": r.id})
+            "sound": "default", "mutable-content": 1}, "id": r.id, "mac": tag(&ph)})
     );
     assert_eq!(p.path, format!("/3/device/{}", "aa01".repeat(16)));
     let h = |k: &str| p.headers[k].as_str();

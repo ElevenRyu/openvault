@@ -1086,6 +1086,7 @@ fn phone_push(v: &Vault, r: &phone::Record) -> Result<()> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let got = std::sync::atomic::AtomicBool::new(false);
     let done = || got.load(std::sync::atomic::Ordering::SeqCst);
+    let name = phone::computer_name();
     phone::serve(
         &listener,
         &r.pair_key,
@@ -1096,14 +1097,15 @@ fn phone_push(v: &Vault, r: &phone::Record) -> Result<()> {
                 got.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             // `push`: the app may now ask the owner to allow notifications.
-            serde_json::json!({"ok": m["op"] == "pending", "requests": [], "push": true})
+            serde_json::json!({"ok": m["op"] == "pending", "requests": [], "push": true,
+                "name": name})
         },
     )?;
     drop(listener);
     if !done() {
         bail!("the phone did not send its push address. Is the app up to date, built with the Push Notifications capability (ios/README.md), and allowed to notify in Settings?");
     }
-    apns::test(v, &r.sign_pk)?;
+    apns::test(v, &r.sign_pk, &phone::push_tag(&r.pair_key))?;
     eprintln!("openvault: Apple accepted a test notification; it should be on your iPhone now");
     if r.notify.is_some() {
         eprintln!(
