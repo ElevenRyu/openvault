@@ -58,7 +58,7 @@ static on Linux).
 ## How it works
 
 ```
-~/.openvault/            (OPENVAULT_HOME)          safe to commit/sync except audit.log, keys/meta.key & phone/
+~/.openvault/            (OPENVAULT_HOME)          stays on this Mac; to share it, see below
   vault.json             public recipients, unlock mode
   keys/se.age            value key, sealed by the Secure Enclave (Touch ID)
   keys/passphrase.age    …or by an scrypt passphrase (Linux/CI)
@@ -68,6 +68,7 @@ static on Linux).
   m/9f2c…e1.age          its metadata: name, env var, description, tags, scope
   phone/                 paired iPhone: public keys, per-secret keys sealed to it
   audit.log              hash-chained log of every use (never values)
+  sync/                  if synced: the current change files and what this Mac has seen
 ```
 
 * **Two keys, two privileges.** The *metadata key* (cached in the macOS login
@@ -97,6 +98,7 @@ static on Linux).
 | `openvault unlock [NAME…] [--for 15m]` / `openvault lock` | Approve secrets ahead of time (no names: all not tagged `confirm`) / end every grant. |
 | `openvault grants` | What is approved right now, where, and for how long. |
 | `openvault phone enroll\|status\|sync\|notify\|remove` | Approve from your iPhone with Face ID. |
+| `openvault sync …`, `openvault mac …` | [Use the vault on all your Macs](#use-it-on-all-your-macs-icloud-drive). |
 | `openvault mcp` | MCP stdio server for agents. |
 
 `ov` is a short alias for `openvault`.
@@ -142,6 +144,59 @@ Touch ID at the Mac (`openvault phone sync` does it right away).
 Nothing goes through a server: the phone talks to the Mac's Tailscale address, and only
 while a request is waiting. Approvals are cryptographically bound to one request, and
 values never leave the Mac. [How and why](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id).
+
+The app remembers one Mac. Each Mac is paired on its own, so pairing a second Mac
+replaces the first one in the app.
+
+## Use it on all your Macs (iCloud Drive)
+
+Every Mac keeps a complete vault and unlocks it with its own Secure Enclave key. iCloud
+Drive only carries sealed change files between them. No server, no daemon: each openvault
+command first picks up what the other Macs did.
+
+**On the Mac that has the vault:**
+
+```sh
+openvault sync on        # saves a backup, copies the secrets to iCloud Drive/openvault, checks them
+```
+
+**On the new Mac** (same iCloud account, iCloud Drive on):
+
+```sh
+brew install age-plugin-se
+cargo install --locked --git https://github.com/ElevenRyu/openvault openvault
+openvault mac join       # shows a code and waits
+```
+
+**Back on the first Mac:** run `openvault mac approve`, enter that code, Touch ID. The new
+Mac asks for its own Touch ID and is ready. The same recovery key works for both.
+
+| Command | What it does |
+|---|---|
+| `openvault sync` | Sync now and wait for downloads. Also repairs damaged local files. |
+| `openvault sync status` | Folder, problems, and secrets that were changed on two Macs at once. |
+| `openvault sync pick NAME VERSION` | Settle such a conflict. Compare first: `openvault get NAME --version VERSION`. |
+| `openvault sync off` / `on` | Stop / resume on this Mac. The vault stays complete here. |
+| `openvault mac list` | The approved Macs. |
+| `openvault mac remove MAC` | Change the vault's keys and lock that Mac out of everything new. |
+
+* **Nothing is overwritten silently.** If two Macs change a secret before they hear of each
+  other, both versions are kept until you pick one. An edit wins over a simultaneous delete.
+* **Offline, not downloaded yet, files missing from the folder:** openvault says so and works
+  with this Mac's copy. Only `openvault rm` deletes a secret on the other Macs.
+* **Per Mac, never synced:** the audit log, the phone pairing, grants, unlock settings and
+  import undo records. `--scope` directories are absolute paths, so a scoped secret
+  only works on Macs that have the same path.
+* **Removing a Mac** prints a **new recovery key** (the old one stops working), and any third
+  Mac has to join again. It cannot take back what that Mac already had: if it was lost or
+  stolen, also replace the secrets themselves where they were issued.
+* **To go back:** `openvault sync off` on every Mac, then delete the iCloud folder. Or restore
+  the backup that `sync on` made (`~/.openvault.backup-…`).
+* Do not sync, commit or copy `~/.openvault` itself to another Mac (Migration Assistant
+  does that too): move such a copy aside and use `mac join`.
+
+What somebody who can write to the folder can and cannot do:
+[threat model](docs/THREAT_MODEL.md#4-someone-who-can-write-to-the-synced-folder).
 
 ## Using it with agents
 
@@ -230,8 +285,10 @@ reporting: [SECURITY.md](SECURITY.md).
   Enclave mode every secret needs your fingerprint or face before it opens. Redaction is a seatbelt, not a
   sandbox: a command you let run *has* the secret.
 * **Other local users:** 0700/0600, and openvault refuses to run on loose permissions.
-* **Stolen disk / backup / git remote:** sees ciphertext only — not even names.
+* **Stolen disk / backup / iCloud folder:** sees ciphertext only — not even names.
   Values need the Secure Enclave (non-exportable) or an scrypt passphrase.
+* **Someone who can write to the iCloud folder:** cannot add a Mac, read anything, or change
+  what secrets are encrypted to; can withhold updates or delete the shared copy.
 * **Malicious import file:** size and zip-bomb caps, fuzzed panic-free parsers.
 * **Supply chain:** cargo-deny + cargo-audit, `unsafe` confined to one module,
   reproducible and static release builds.

@@ -15,6 +15,7 @@ defend against, how, and — just as important — what we do not.
 | Metadata key (X25519 + 256-bit HMAC name key) | wrapped by the value key (`keys/meta.age`) and the recovery key; cached in the macOS login Keychain (or a 0600 local file on Linux) |
 | Phone keys (two P-256: open wraps, sign approvals) | in the iPhone's Secure Enclave, Face ID for every use. The Mac has only the public halves (`phone/phone.json`) |
 | Phone wraps | `phone/w/<id>.json`: the age *file key* of one secret, sealed to the phone |
+| Other Macs | each has the value key sealed to its own Secure Enclave, and the metadata key in its own Keychain |
 | Recovery key (X25519) | on paper, offline. Never stored by openvault |
 
 All encryption is [age](https://age-encryption.org) (X25519 + ChaCha20-Poly1305,
@@ -73,21 +74,72 @@ is `0600` and opened `O_APPEND`.
 * No plaintext ever touches disk: values go from stdin straight into an
   encrypted file; temp files hold only ciphertext; core dumps are disabled.
 
-### 4. Compromised git remote / sync folder
+### 4. Someone who can write to the synced folder
 
-Everything outside `audit.log`, `keys/meta.key` and `phone/` (git-ignored) is
-safe to sync. A remote attacker sees:
+`openvault sync on` shares a vault between your Macs through iCloud Drive. Assume the
+folder is hostile: somebody got into the iCloud account, or malware can write to it.
 
-* the **number** of secrets and their sizes rounded up to 256 bytes;
-* file ids that are `HMAC-SHA256(name_key, name)` — no names, no grouping;
-* public recipients in `vault.json`.
+**Design.** Each Mac has a complete local vault. The folder holds *records*, one small
+file per change, sealed with ChaCha20-Poly1305 under a key derived from the vault's name
+key. That key is never in the folder. What a Mac trusts is all local:
+`vault.json` (what new secrets are encrypted to), its own wrapped keys, and
+`sync/state.json` (the version of every secret it has seen, and the approved Macs).
+Nothing in the folder can change a key, a recipient or a setting.
 
-Integrity: an attacker with push access can delete or roll back files, and
-can swap ciphertexts between ids. Swaps are detected — every value is bound
-to its name inside the encryption, and metadata ids are re-derived and
-checked on read (`swapped_ciphertexts_are_detected`). Rollback to an older
-*valid* ciphertext of the same secret is **not** detected; review vault
-history like any other code.
+| Attack | Why it fails | Test |
+|---|---|---|
+| Add their own Mac to the list | entries that are not sealed with the vault's keys are ignored and reported | `files_by_others_are_ignored_and_reported` |
+| Get new secrets encrypted to their key | the recipient comes from the local `vault.json`, and is checked against the real key at every unlock | same, `a_changed_recipient_in_vault_json_is_noticed` |
+| Ask to join, or put their key into your new Mac's request | requests are authenticated with a 100-bit one-time code that is only shown on the new Mac's screen; approving needs that code and Touch ID | `nobody_joins_without_the_code_and_a_swapped_key_is_refused` |
+| Give the new Mac a vault of theirs, so that it encrypts to them | the answer is authenticated with the same code | `a_new_mac_does_not_accept_a_vault_from_someone_else` |
+| Change or forge a secret, its env var, tags or scope | authenticated encryption; ids are bound to names | `a_modified_record_is_ignored_and_the_original_is_kept` |
+| Bring back an old value or a deleted secret | every record has a version vector; a Mac ignores what it knows to be superseded | `rolling_the_folder_back_changes_nothing_on_macs_that_know_better` |
+| Show a *new* Mac an old folder | the approving Mac tells it, sealed, which versions exist; it warns until all have arrived | `a_new_mac_notices_an_old_or_incomplete_folder` |
+| Delete files to delete secrets | only a sealed deletion record deletes; missing files are put back by the Macs that have them | `missing_and_not_downloaded_files_never_delete_a_secret` |
+
+**What a folder writer still can do**
+* *Withhold.* A Mac cannot know about a change that it is not shown. It keeps using
+  the previous value, for as long as the attacker likes, without a warning.
+* *Delete or block* the shared copy, and slow openvault down with junk files. Every Mac
+  continues with its own copy, but they no longer hear of each other. If only one Mac
+  has a new secret and is lost before syncing, that secret is lost.
+* *Watch:* the number of secrets and Macs, sizes rounded up to 256 bytes, which record
+  ids change and when, and which records are deletions. While a Mac is joining also its
+  name and public key. No names, values or recipients of the vault.
+* *Keep* old records. They stay readable for whoever later gets the old keys.
+
+**Adding a Mac.** The new Mac creates its own Secure Enclave key. The approving Mac
+unlocks with Touch ID and seals the vault's keys to that key; the result, useless on any
+other machine, travels through the folder. No private key is ever exported, and iCloud
+Keychain is not used. The code must stay between your two screens until the Mac has
+joined: whoever knows it *and* can write to the folder could answer in the other's place.
+
+**Removing a Mac** (`openvault mac remove`) makes new keys, encrypts every secret again for
+the Mac you are on, prints a new recovery key and starts a new folder. Test:
+`removing_a_mac_changes_every_key`.
+* It **does** keep the removed Mac, the old recovery key and old copies of the folder
+  from opening anything stored afterwards, and from writing to the vault.
+* It **does not** take back what that Mac had. It holds a full local copy and the old
+  keys. If you do not control it any more, replace the secrets where they were issued.
+* Other Macs must join again. They cannot be moved over automatically, because a removed
+  Mac knows the old keys and could fake such a message. They are told which of their
+  changes did not make it into the new vault.
+* The old vault stays in `~/.openvault.old-…` (and iCloud keeps deleted files for a
+  while). Delete it when all is well.
+
+**What sharing adds to your risk.** All Macs are equal. `add`, `rm` and metadata changes
+have never needed Touch ID, so a program running as you on one Mac can now overwrite or
+delete a secret, or drop its `confirm` tag, on all of them. It cannot read values without
+an approval. As with the phone, the Touch ID prompt does not say what it is for: a
+malicious program that gets you to touch the sensor at the wrong moment could approve its
+own "Mac".
+
+The cryptographic parts are standard (age, ChaCha20-Poly1305, HMAC-SHA256); their
+combination for syncing and joining is openvault's own and has not been independently audited.
+
+**Syncing `~/.openvault` itself** (git, Dropbox) is not protected like this: `vault.json`
+would then come from the remote, and with it what new secrets are encrypted to. openvault
+notices at the next unlock, not before. Use `openvault sync` instead.
 
 ### 5. A malicious import file
 

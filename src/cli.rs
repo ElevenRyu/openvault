@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use age::secrecy::ExposeSecret;
+use age::secrecy::{ExposeSecret, SecretString};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::audit;
 use crate::discover;
 use crate::import::{self, Conflict, Format};
+use crate::mac;
 use crate::mcp;
 use crate::names;
 use crate::phone;
@@ -19,9 +20,10 @@ use crate::platform::{self, SecretBuf};
 use crate::policy;
 use crate::run::{self, Request};
 use crate::session;
+use crate::sync;
 use crate::unlock::{self, Auth};
 use crate::util;
-use crate::vault::{self, Meta, Vault};
+use crate::vault::{self, Meta, MetaKeys, Vault};
 
 #[derive(Parser)]
 #[command(
@@ -85,6 +87,9 @@ enum Cmd {
         /// a fresh Touch ID / passphrase (or OPENVAULT_IDENTITY, which is root access anyway).
         #[arg(long)]
         reveal: bool,
+        /// One of several versions made on different Macs at the same time (see `sync status`).
+        #[arg(long)]
+        version: Option<String>,
     },
     /// List secret names (decrypts metadata only).
     Ls {
@@ -183,6 +188,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PhoneCmd,
     },
+    /// Use this vault on your other Macs through iCloud Drive. Without a subcommand: sync now.
+    Sync {
+        #[command(subcommand)]
+        cmd: Option<SyncCmd>,
+    },
+    /// The Macs that can open this vault: list, add, remove.
+    Mac {
+        #[command(subcommand)]
+        cmd: MacCmd,
+    },
     /// Serve the agent tools (search, list_env, run) over MCP stdio.
     Mcp,
     /// Internal: the session agent process.
@@ -191,6 +206,64 @@ enum Cmd {
     /// Internal: Touch ID for a request that is also waiting on the phone.
     #[command(name = "__approve", hide = true)]
     Approve,
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Share this vault through iCloud Drive (makes a backup first), or resume.
+    On {
+        /// Folder to use instead of iCloud Drive/openvault.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// What to call this Mac (default: its name in System Settings).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Stop syncing this Mac. The vault stays complete and usable here.
+    Off,
+    /// Show the folder, problems, and secrets that were changed on two Macs at once.
+    Status,
+    /// Keep one VERSION (from `sync status`) of a secret that was changed on two Macs at once.
+    Pick { name: String, version: String },
+}
+
+#[derive(Subcommand)]
+enum MacCmd {
+    /// On a new Mac: ask to be added to your vault, and wait for the approval.
+    Join {
+        /// Shared folder (default: iCloud Drive/openvault).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// What to call this Mac (default: its name in System Settings).
+        #[arg(long)]
+        name: Option<String>,
+        /// se (Secure Enclave + Touch ID, the default) or passphrase.
+        #[arg(long)]
+        unlock: Option<String>,
+        /// Secure Enclave access control, see `openvault init --help`.
+        #[arg(long, default_value = "any-biometry")]
+        se_access_control: String,
+        /// How long to wait for the approval.
+        #[arg(long, default_value = "30m")]
+        wait: String,
+    },
+    /// On a Mac that has the vault: approve a new Mac. Asks for the code it shows, then
+    /// for Touch ID.
+    Approve {
+        /// How long to wait for iCloud to deliver the request.
+        #[arg(long, default_value = "3m")]
+        wait: String,
+    },
+    /// The Macs that can open this vault.
+    List,
+    /// Remove a Mac: changes the vault's keys and prints a new recovery key.
+    Remove {
+        /// Name or id from `openvault mac list`.
+        mac: String,
+        /// Write the new recovery key to this file (0600) instead of the terminal.
+        #[arg(long)]
+        recovery_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -233,6 +306,14 @@ fn cwd() -> Result<PathBuf> {
     Ok(std::env::current_dir()?.canonicalize()?)
 }
 
+/// The vault and its metadata key, brought up to date with the other Macs.
+fn open_vault() -> Result<(Vault, MetaKeys)> {
+    let v = Vault::open()?;
+    let mk = unlock::meta_keys(&v)?;
+    sync::auto(&v, &mk, false);
+    Ok((v, mk))
+}
+
 fn dispatch(cmd: Cmd) -> Result<i32> {
     match cmd {
         Cmd::Init {
@@ -250,7 +331,11 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             force,
             meta_only,
         } => cmd_add(&name, description, tags, env, scope, force, meta_only),
-        Cmd::Get { name, reveal } => cmd_get(&name, reveal),
+        Cmd::Get {
+            name,
+            reveal,
+            version,
+        } => cmd_get(&name, reveal, version),
         Cmd::Ls { prefix, json } => cmd_ls(prefix, json),
         Cmd::Search { query, json, limit } => cmd_search(&query.join(" "), json, limit),
         Cmd::Env { dir, json } => cmd_env(dir, json),
@@ -296,6 +381,8 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
         }
         Cmd::Grants => cmd_grants(),
         Cmd::Phone { cmd } => cmd_phone(cmd),
+        Cmd::Sync { cmd } => cmd_sync(cmd),
+        Cmd::Mac { cmd } => cmd_mac(cmd),
         Cmd::Approve => {
             session::approve_pending()?;
             Ok(0)
@@ -338,23 +425,25 @@ fn cmd_init(
         },
         res.meta_cache
     );
-    match recovery_file {
+    show_recovery(&res.recovery_key, recovery_file.as_deref())?;
+    Ok(0)
+}
+
+fn show_recovery(key: &SecretString, file: Option<&Path>) -> Result<()> {
+    match file {
         Some(p) => {
-            util::write_atomic(
-                &p,
-                format!("{}\n", res.recovery_key.expose_secret()).as_bytes(),
-            )?;
+            util::write_atomic(p, format!("{}\n", key.expose_secret()).as_bytes())?;
             eprintln!("openvault: recovery key written to {} — print it, store it offline, then delete the file.", p.display());
         }
         None => {
             println!(
                 "\nRECOVERY KEY — write this down and keep it offline. It decrypts everything:\n"
             );
-            println!("    {}\n", res.recovery_key.expose_secret());
+            println!("    {}\n", key.expose_secret());
             println!("To recover: OPENVAULT_IDENTITY=<key> openvault ...   (or plain `age -d -i` on keys/recovery.age)");
         }
     }
-    Ok(0)
+    Ok(())
 }
 
 fn read_value(name: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -399,8 +488,7 @@ fn cmd_add(
     if let Some(e) = &env {
         names::validate_env_var(e)?;
     }
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     let existing = v.read_meta(&mk, name)?;
     if meta_only && existing.is_none() {
         bail!("{name} does not exist");
@@ -439,6 +527,7 @@ fn cmd_add(
         v.put(&mk, &meta, &value)?;
         eprintln!("openvault: stored {name} (env: {})", meta.env_var());
     }
+    sync::auto(&v, &mk, true);
     audit::record(
         &v.home,
         if meta_only { "meta" } else { "add" },
@@ -450,7 +539,7 @@ fn cmd_add(
     Ok(0)
 }
 
-fn cmd_get(name: &str, reveal: bool) -> Result<i32> {
+fn cmd_get(name: &str, reveal: bool, version: Option<String>) -> Result<i32> {
     let name = names::strip_ref(name).to_string();
     names::validate(&name)?;
     let v = Vault::open()?;
@@ -477,6 +566,7 @@ fn cmd_get(name: &str, reveal: bool) -> Result<i32> {
         return refuse("--reveal needs a human at a terminal (stdin is not a terminal)");
     }
     let mk = unlock::meta_keys(&v)?;
+    sync::auto(&v, &mk, false);
     let meta = v
         .read_meta(&mk, &name)?
         .with_context(|| format!("no secret named {name}"))?;
@@ -495,7 +585,13 @@ fn cmd_get(name: &str, reveal: bool) -> Result<i32> {
     if vk.auth == Auth::Interactive && !util::stdin_is_tty() && !to_tty {
         return refuse("--reveal needs a human at a terminal");
     }
-    let value: SecretBuf = v.read_value(&mk, &vk.identity, &name)?;
+    let value: SecretBuf = match version {
+        None => v.read_value(&mk, &vk.identity, &name)?,
+        Some(n) => {
+            let (ct, _) = sync::version(&v, &mk, &name, &n)?;
+            Vault::open_value(&vk.identity, &ct, &name)?
+        }
+    };
     audit::record(
         &v.home,
         "get",
@@ -518,8 +614,7 @@ fn cmd_get(name: &str, reveal: bool) -> Result<i32> {
 }
 
 fn cmd_ls(prefix: Option<String>, json: bool) -> Result<i32> {
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     let mut all = v.all_meta(&mk)?;
     if let Some(p) = prefix {
         let p = names::strip_ref(&p).trim_end_matches('/').to_string();
@@ -536,8 +631,7 @@ fn cmd_ls(prefix: Option<String>, json: bool) -> Result<i32> {
 }
 
 fn cmd_search(query: &str, json: bool, limit: usize) -> Result<i32> {
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     let hits = discover::search(&v.all_meta(&mk)?, query, limit);
     if json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
@@ -572,8 +666,7 @@ fn cmd_env(dir: Option<PathBuf>, json: bool) -> Result<i32> {
             .with_context(|| format!("no such directory {}", d.display()))?,
         None => cwd()?,
     };
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     let project = policy::find(&dir)?;
     let entries = discover::env_for(&v.all_meta(&mk)?, project.as_ref(), &dir);
     if json {
@@ -609,8 +702,7 @@ fn cmd_env(dir: Option<PathBuf>, json: bool) -> Result<i32> {
 }
 
 fn cmd_rm(list: &[String]) -> Result<i32> {
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     let mut code = 0;
     let mut removed = Vec::new();
     for n in list {
@@ -626,6 +718,7 @@ fn cmd_rm(list: &[String]) -> Result<i32> {
     }
     if !removed.is_empty() {
         audit::record(&v.home, "rm", &removed, true, None, "cli")?;
+        sync::auto(&v, &mk, true);
     }
     Ok(code)
 }
@@ -640,8 +733,7 @@ fn cmd_run(
     if no_redact && !(util::stdin_is_tty() && util::stdout_is_tty()) {
         bail!("--no-redact requires an interactive terminal (stdin and stdout); agents always get redacted output");
     }
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     let req = Request {
         only,
         env,
@@ -670,8 +762,7 @@ fn cmd_import(
     undo: Option<String>,
     shred: bool,
 ) -> Result<i32> {
-    let v = Vault::open()?;
-    let mk = unlock::meta_keys(&v)?;
+    let (v, mk) = open_vault()?;
     if let Some(id) = undo {
         let id = if id == "last" {
             import::latest_batch(&v)?
@@ -684,6 +775,7 @@ fn cmd_import(
         }
         eprintln!("openvault: undid import {id}: {n} secret(s) reverted");
         audit::record(&v.home, "import-undo", &[id], true, None, "cli")?;
+        sync::auto(&v, &mk, true);
         return Ok(0);
     }
     let conflict = Conflict::parse(on_conflict)?;
@@ -751,6 +843,7 @@ fn cmd_import(
         res.skipped,
         res.batch
     );
+    sync::auto(&v, &mk, true);
     maybe_shred(&path, shred)?;
     Ok(0)
 }
@@ -806,6 +899,7 @@ fn cmd_unlock(list: &[String], ttl: Option<String>) -> Result<i32> {
         bail!("session TTL is 0 (grants disabled); pass --for 15m");
     }
     let mk = unlock::meta_keys(&v)?;
+    sync::auto(&v, &mk, false);
     let cwd = cwd()?;
     let (names, scope): (Vec<String>, Option<&Path>) = if list.is_empty() {
         let all = v.all_meta(&mk)?;
@@ -980,7 +1074,8 @@ fn phone_enroll(
     // Only the value key can make wraps, so this needs Touch ID.
     let vk = unlock::value_key(v, false)?;
     let r = phone::new_record(v, &vk.identity, &p, &pair_key, addr, notify);
-    keep_out_of_git(v)?;
+    // Vaults made before phone approval existed do not ignore it yet.
+    sync::ignore_in_git(&v.home, "phone/")?;
     phone::save(v, &r)?;
     let n = phone::sync(v, &mk, &vk.identity)?;
     audit::record(
@@ -998,16 +1093,140 @@ fn phone_enroll(
     Ok(())
 }
 
-/// Vaults made before phone approval existed do not ignore `phone/` yet.
-fn keep_out_of_git(v: &Vault) -> Result<()> {
-    let p = v.home.join(".gitignore");
-    let mut s = std::fs::read_to_string(&p).unwrap_or_default();
-    if !s.lines().any(|l| l == "phone/") {
-        if !s.is_empty() && !s.ends_with('\n') {
-            s.push('\n');
+fn cmd_sync(cmd: Option<SyncCmd>) -> Result<i32> {
+    let v = Vault::open()?;
+    let mk = unlock::meta_keys(&v)?;
+    match cmd {
+        None => {
+            if v.cfg.sync.is_some() {
+                sync::repair(&v, &mk)?;
+            }
+            let r = sync::run(&v, &mk, sync::PATIENT)?;
+            for c in &r.changes {
+                let what = if c.deleted { "removed" } else { "updated" };
+                eprintln!("openvault: {what} {}", c.name);
+            }
+            let w = r.warnings();
+            for w in &w {
+                eprintln!("openvault: warning: {w}");
+            }
+            if w.is_empty() {
+                eprintln!("openvault: up to date");
+            }
+            return Ok(i32::from(!w.is_empty()));
         }
-        s.push_str("phone/\n");
-        util::write_atomic(&p, s.as_bytes())?;
+        Some(SyncCmd::On { dir, name }) => {
+            if v.cfg.sync.is_some() {
+                if dir.is_some() || name.is_some() {
+                    bail!(
+                        "this vault is synced already; --dir and --name only apply the first time"
+                    );
+                }
+                sync::set_paused(&v, false)?;
+                sync::auto(&Vault::open()?, &mk, false);
+                eprintln!("openvault: syncing is on");
+                return Ok(0);
+            }
+            let dir = sync::resolve_dir(dir)?;
+            let name = name
+                .map(|n| phone::clean_label(&n, 40))
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(sync::this_mac_name);
+            let r = sync::turn_on(&v, &mk, dir, name)?;
+            let what = Some(format!("{} secrets to {}", r.secrets, r.dir.display()));
+            audit::record(&v.home, "sync-on", &[], true, what, "cli")?;
+            eprintln!(
+                "openvault: {} secret(s) copied to {} and checked. This Mac keeps its complete vault.\n\
+                 openvault: the vault as it was is saved in {}; delete that once all is well\n\
+                 openvault: to add another Mac, run `openvault mac join` there",
+                r.secrets,
+                r.dir.display(),
+                r.backup.display()
+            );
+        }
+        Some(SyncCmd::Off) => {
+            sync::set_paused(&v, true)?;
+            audit::record(&v.home, "sync-off", &[], true, None, "cli")?;
+            eprintln!("openvault: syncing is off on this Mac; `openvault sync on` resumes and exchanges what changed meanwhile");
+        }
+        Some(SyncCmd::Status) => sync::status(&v, &mk)?,
+        Some(SyncCmd::Pick { name, version }) => {
+            let name = names::strip_ref(&name).to_string();
+            names::validate(&name)?;
+            sync::pick(&v, &mk, &name, &version)?;
+            let what = Some(format!("version {version}"));
+            audit::record(
+                &v.home,
+                "sync-pick",
+                std::slice::from_ref(&name),
+                true,
+                what,
+                "cli",
+            )?;
+            sync::auto(&v, &mk, true);
+            eprintln!("openvault: kept version {version} of {name}");
+        }
     }
-    Ok(())
+    Ok(0)
+}
+
+fn cmd_mac(cmd: MacCmd) -> Result<i32> {
+    match cmd {
+        MacCmd::Join {
+            dir,
+            name,
+            unlock,
+            se_access_control,
+            wait,
+        } => mac::join(
+            &vault::home_dir()?,
+            mac::JoinOptions {
+                name,
+                dir,
+                unlock,
+                se_access_control,
+                wait: session::parse_duration(&wait)?,
+            },
+        )?,
+        MacCmd::Approve { wait } => {
+            let (v, mk) = open_vault()?;
+            // Not an argument: other users can see those.
+            eprint!("Code shown on the new Mac: ");
+            let mut code = Zeroizing::new(String::new());
+            io::stdin().read_line(&mut code)?;
+            let name = mac::approve(&v, &mk, &code, session::parse_duration(&wait)?)?;
+            eprintln!("openvault: {name:?} was approved; it finishes by itself once iCloud has delivered the answer");
+        }
+        MacCmd::List => {
+            let (v, _) = open_vault()?;
+            print!(
+                "{}",
+                util::table(&["NAME", "ADDED", "ID", ""], &mac::list(&v)?)
+            );
+        }
+        MacCmd::Remove { mac, recovery_file } => {
+            if recovery_file.is_none() && !util::stdout_is_tty() {
+                bail!("removing a Mac makes a new recovery key, which is not printed to a non-terminal; use --recovery-file PATH");
+            }
+            let (v, mk) = open_vault()?;
+            let r = mac::remove(&v, &mk, &mac, &|k| {
+                show_recovery(k, recovery_file.as_deref())
+            })?;
+            eprintln!(
+                "openvault: removed {:?}. The vault has new keys; the OLD RECOVERY KEY NO LONGER WORKS, use the new one\n\
+                 openvault: that Mac may still have every value it could read until now. If it was lost or stolen, \
+                 replace those values where they were issued\n\
+                 openvault: the vault with the old keys is saved in {}; delete it once all is well",
+                r.name,
+                r.old.display()
+            );
+            if !r.others.is_empty() {
+                eprintln!(
+                    "openvault: these Macs have to join again (`openvault mac join` there): {}",
+                    r.others.join(", ")
+                );
+            }
+        }
+    }
+    Ok(0)
 }

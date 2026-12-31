@@ -173,6 +173,21 @@ pub fn new_record(
     }
 }
 
+/// The vault got new keys: keep the pairing, if it was made with the old ones.
+pub fn rekey(v: &Vault, old: &x25519::Identity, new: &x25519::Identity) -> Result<()> {
+    let Some(mut r) = load(v)? else { return Ok(()) };
+    let want = unhex(&r.mac).unwrap_or_default();
+    if record_mac(v, old, &r.sign_pk, &r.seal_pk)
+        .verify_slice(&want)
+        .is_err()
+    {
+        bail!("the phone record was not made with this vault's key (tampered?); run `openvault phone remove` first");
+    }
+    let mac = record_mac(v, new, &r.sign_pk, &r.seal_pk);
+    r.mac = util::hex(&mac.finalize().into_bytes());
+    save(v, &r)
+}
+
 // ------------------------------------------------------------------- wraps
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

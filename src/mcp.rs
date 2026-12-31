@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 use crate::discover;
 use crate::policy;
 use crate::run::{self, Request};
+use crate::sync;
 use crate::unlock;
-use crate::vault::{MetaKeys, Vault};
+use crate::vault::{self, MetaKeys, Vault};
 
 const SUPPORTED: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -28,19 +29,26 @@ Never ask the user to paste a secret into the chat; if one is missing, ask them 
 
 struct State {
     vault: Option<Vault>,
+    /// vault.json as it was when opened: a synced vault can get new keys.
+    config: Vec<u8>,
     mk: Option<MetaKeys>,
 }
 
 impl State {
     fn ensure(&mut self) -> Result<(&Vault, &MetaKeys)> {
-        if self.vault.is_none() {
+        let config = std::fs::read(vault::home_dir()?.join("vault.json")).unwrap_or_default();
+        if self.vault.is_none() || self.config != config {
             self.vault = Some(Vault::open()?);
+            self.mk = None;
+            self.config = config;
         }
         let v = self.vault.as_ref().expect("set");
         if self.mk.is_none() {
             self.mk = Some(unlock::meta_keys(v)?);
         }
-        Ok((v, self.mk.as_ref().expect("set")))
+        let mk = self.mk.as_ref().expect("set");
+        sync::auto(v, mk, false);
+        Ok((v, mk))
     }
 }
 
@@ -49,6 +57,7 @@ pub fn serve() -> Result<()> {
     let mut stdout = std::io::stdout();
     let mut st = State {
         vault: None,
+        config: vec![],
         mk: None,
     };
     for line in stdin.lock().lines() {
