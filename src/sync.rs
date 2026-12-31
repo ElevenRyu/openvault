@@ -1162,6 +1162,9 @@ pub fn status(v: &Vault, mk: &MetaKeys) -> Result<()> {
         // Whoever put it there chose the name: print it escaped.
         println!("  ignored file: {f:?} in {}", shared(c).display());
     }
+    if !r.rejected.is_empty() {
+        println!("  These can be deleted. If one replaced a real change, the Mac that made it delivers it again.");
+    }
     for (id, heads) in st.heads.iter().filter(|(_, h)| in_conflict(h)) {
         let name = v.name_of(mk, id).unwrap_or_else(|| id.clone());
         println!("\n{name}: choose with `openvault sync pick {name} VERSION`");
