@@ -37,6 +37,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use crate::apns;
 use crate::audit;
 use crate::names;
 use crate::phone;
@@ -257,13 +258,38 @@ fn ensure_agent(v: &Vault, mk: &MetaKeys) -> Result<Client> {
     bail!("the session agent does not answer")
 }
 
+/// The `openvault` installed next to `ov`, if this is `ov`. The Keychain tells the
+/// two apart, so the agent runs as `openvault` whoever starts it. A link to some other
+/// place does not count: `check_server` would refuse that agent.
+fn main_program(me: &Path) -> Option<PathBuf> {
+    let me = me.canonicalize().ok()?;
+    let main = me.with_file_name("openvault");
+    (me.ends_with("ov") && main.canonicalize().ok()? == main).then_some(main)
+}
+
 fn spawn_agent(v: &Vault, mk: &MetaKeys) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let me = std::env::current_exe()?;
+    if let Some(main) = main_program(&me) {
+        if start_agent(&main, v, mk, Duration::from_secs(5)).is_ok() {
+            return Ok(());
+        }
+    }
+    start_agent(&me, v, mk, Duration::MAX)
+}
+
+fn start_agent(exe: &Path, v: &Vault, mk: &MetaKeys, limit: Duration) -> Result<()> {
     let mut cmd = Command::new(exe);
     // The agent gets a minimal environment: nothing secret, and no agent markers
     // from whoever started it (its audit entries describe the *requester*).
     cmd.env_clear();
-    for k in ["PATH", "HOME", "OPENVAULT_RUNTIME_DIR", "XDG_RUNTIME_DIR"] {
+    for k in [
+        "PATH",
+        "HOME",
+        "OPENVAULT_RUNTIME_DIR",
+        "XDG_RUNTIME_DIR",
+        #[cfg(debug_assertions)]
+        apns::TEST_SERVER,
+    ] {
         if let Some(val) = std::env::var_os(k) {
             cmd.env(k, val);
         }
@@ -277,16 +303,44 @@ fn spawn_agent(v: &Vault, mk: &MetaKeys) -> Result<()> {
         .process_group(0)
         .spawn()
         .context("could not start the session agent")?;
+    let started = greet_agent(&mut child, exe, v, mk, limit);
+    if started.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    started
+}
+
+fn greet_agent(
+    child: &mut Child,
+    exe: &Path,
+    v: &Vault,
+    mk: &MetaKeys,
+    limit: Duration,
+) -> Result<()> {
+    // A script would run as its interpreter: tell it nothing.
+    #[cfg(target_os = "macos")]
+    if platform::process_path(child.id()).and_then(|p| p.canonicalize().ok())
+        != exe.canonicalize().ok()
+    {
+        bail!("{} is not a program", exe.display());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = exe;
     {
         let mut stdin = child.stdin.take().context("agent stdin")?;
         // Only the metadata key: names, never values.
         let msg = Zeroizing::new(format!("{}\n{}", v.home.display(), *mk.serialize()));
         stdin.write_all(msg.as_bytes())?;
     }
-    let mut ready = String::new();
-    BufReader::new(child.stdout.take().context("agent stdout")?).read_line(&mut ready)?;
-    if ready.trim() != "ready" {
-        let _ = child.wait();
+    let out = child.stdout.take().context("agent stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(out.take(64)).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    if rx.recv_timeout(limit).unwrap_or_default().trim() != "ready" {
         bail!("the session agent failed to start");
     }
     Ok(())
@@ -1229,10 +1283,7 @@ fn new_request(
             .clamp(1, 900),
     );
     let (key, eph) = phone::request_key();
-    let now = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = util::unix_now();
     let r = phone::Request {
         v: 1,
         id: util::random_hex(16),
@@ -1350,16 +1401,26 @@ fn listen_for_phone(a: &Arc<Agent>) {
     });
 }
 
-/// Run the owner's notification command. It learns nothing about the request.
-fn notify(a: &Agent, rec: &phone::Record, seen: &mut std::collections::HashSet<String>) {
-    let Some(cmd) = &rec.notify else { return };
-    let mut fresh = false;
+/// Tell the owner that something new is waiting: a push to the phone and/or their
+/// own command. Neither can answer the request, and nobody waits for them.
+fn notify(a: &Arc<Agent>, rec: &phone::Record, seen: &mut std::collections::HashSet<String>) {
+    let mut fresh = None;
     for p in a.state().pending.iter().filter(|p| p.outcome.is_none()) {
-        fresh |= seen.insert(p.id.clone());
+        if seen.insert(p.id.clone()) {
+            fresh = Some((p.id.clone(), p.deadline));
+        }
     }
-    if !fresh {
-        return;
-    }
+    let Some((id, deadline)) = fresh else { return };
+    let (agent, phone) = (Arc::clone(a), rec.sign_pk.clone());
+    let tag = phone::push_tag(&rec.pair_key);
+    std::thread::spawn(move || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let until = util::unix_now() + left.as_secs();
+        if let Err(e) = apns::wake(&agent.v, &phone, &tag, &id, until) {
+            agent.audit("push", &[], false, format!("{e:#}"));
+        }
+    });
+    let Some(cmd) = &rec.notify else { return };
     if let Ok(mut c) = Command::new("/bin/sh")
         .args(["-c", cmd])
         .stdin(Stdio::null())
@@ -1377,12 +1438,18 @@ fn from_phone(a: &Agent, rec: &phone::Record, m: &Value) -> Value {
     let id = m["id"].as_str().unwrap_or_default();
     match m["op"].as_str() {
         Some("pending") => {
+            match apns::remember(&a.v, &rec.sign_pk, &m["push"]) {
+                Ok(true) => a.audit("push-address", &[], true, "from the phone".into()),
+                Ok(false) => {}
+                Err(e) => a.audit("push-address", &[], false, format!("{e:#}")),
+            }
             let st = a.state();
             let open = st
                 .pending
                 .iter()
                 .filter(|p| p.outcome.is_none() && Instant::now() < p.deadline);
-            json!({"ok": true, "requests": open.map(|p| &p.request).collect::<Vec<_>>()})
+            let requests = open.map(|p| &p.request).collect::<Vec<_>>();
+            json!({"ok": true, "requests": requests, "name": phone::computer_name()})
         }
         Some("deny") => {
             let mut st = a.state();
