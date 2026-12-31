@@ -146,8 +146,9 @@ while a request is waiting. Approvals are cryptographically bound to one request
 values never leave the Mac. [How and why](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id).
 
 One iPhone can be paired with several Macs: run `openvault phone enroll` on each and add it
-under *Macs* in the app. Every Mac gets its own keys, and requests and notifications say
-which Mac they are from. To remove one, remove it in the app and run `openvault phone remove`
+under *Macs* in the app. Every Mac gets its own keys, and requests say which Mac they are
+from (notifications too, in an app built as in [ios/README.md](ios/README.md#push-notifications)
+on the command line). To remove one, remove it in the app and run `openvault phone remove`
 on that Mac.
 
 ### Push notifications

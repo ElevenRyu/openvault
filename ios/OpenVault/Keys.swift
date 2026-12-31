@@ -64,6 +64,11 @@ struct Enrollment: Codable, Identifiable {
         custom ?? reported ?? Pairing.label(pairing.name) ?? "Mac at \(pairing.host)"
     }
 
+    /// With the address when another Mac goes by the same name.
+    func title(among macs: [Enrollment]) -> String {
+        macs.contains { $0.id != id && $0.name == name } ? "\(name) (\(pairing.host))" : name
+    }
+
     private static let service: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword,
         kSecAttrService: "openvault.enrollment",

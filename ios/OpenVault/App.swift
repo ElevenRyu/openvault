@@ -12,7 +12,8 @@ struct OpenVaultApp: App {
                 if macs.isEmpty {
                     PairView(paired: macs) { add($0) }
                 } else {
-                    RequestsView(macs: macs, add: add, rename: rename, remove: remove)
+                    RequestsView(
+                        macs: macs, add: add, rename: rename, answeredBy: answeredBy, remove: remove)
                 }
             }
             .tint(.primary)
@@ -21,7 +22,7 @@ struct OpenVaultApp: App {
         }
     }
 
-    private func share(_ e: Enrollment) { MacNames.set(e.name, tag: e.pairing.tag) }
+    private func share(_ e: Enrollment) { MacNames.set(e.title(among: macs), tag: e.pairing.tag) }
 
     private func add(_ e: Enrollment) {
         if let i = macs.firstIndex(where: { $0.id == e.id }) {
@@ -30,21 +31,47 @@ struct OpenVaultApp: App {
         } else {
             macs.append(e)
         }
-        share(e)
+        macs.forEach(share)
     }
 
-    private func rename(_ e: Enrollment) {
-        guard let i = macs.firstIndex(where: { $0.id == e.id }) else { return }
+    private func rename(_ id: String, to name: String?) {
+        change(id) { $0.custom = name }
+    }
+
+    /// The Mac answered under this pairing.
+    private func answeredBy(_ e: Enrollment, saying name: String?) {
+        guard macs.contains(where: { $0.id == e.id && $0.pairing.key == e.pairing.key }) else {
+            return
+        }
+        change(e.id) {
+            if $0.confirmed == false { $0.confirmed = true }
+            // Only for a pairing made without a name, and only once: a Mac cannot
+            // rename itself later, and so cannot start to look like another one.
+            if $0.reported == nil, Pairing.label($0.pairing.name) == nil {
+                $0.reported = Pairing.label(name)
+            }
+        }
+    }
+
+    /// Starts from the copy that is current now, never from one a task kept.
+    private func change(_ id: String, _ edit: (inout Enrollment) -> Void) {
+        guard let i = macs.firstIndex(where: { $0.id == id }) else { return }
+        var e = macs[i]
+        edit(&e)
+        guard e.confirmed != macs[i].confirmed || e.reported != macs[i].reported
+            || e.custom != macs[i].custom
+        else { return }
         // Keeping the old name is better than showing one that will not last.
         guard (try? e.save()) != nil else { return }
         macs[i] = e
-        share(e)
+        macs.forEach(share)
     }
 
     private func remove(_ e: Enrollment) {
         e.delete()
         MacNames.delete(tag: e.pairing.tag)
         macs.removeAll { $0.id == e.id }
+        macs.forEach(share)
         if macs.isEmpty { Push.shared.stop() }
     }
 }
@@ -69,7 +96,8 @@ enum Notice: Equatable {
 struct RequestsView: View {
     let macs: [Enrollment]
     let add: (Enrollment) -> Void
-    let rename: (Enrollment) -> Void
+    let rename: (String, String?) -> Void
+    let answeredBy: (Enrollment, String?) -> Void
     let remove: (Enrollment) -> Void
     @Environment(\.scenePhase) private var phase
     @State private var waiting: [Waiting] = []
@@ -148,7 +176,7 @@ struct RequestsView: View {
     }
 
     private func name(_ id: String) -> String {
-        macs.first { $0.id == id }?.name ?? "removed Mac"
+        macs.first { $0.id == id }?.title(among: macs) ?? "removed Mac"
     }
 
     /// The Mac of the tapped notification, if it says one.
@@ -185,10 +213,10 @@ struct RequestsView: View {
 
     @ViewBuilder private var searching: some View {
         if silent < 3 {
-            ProgressView("Asking \(target?.name ?? "your Mac")…")
+            ProgressView("Asking \(target.map { name($0.id) } ?? "your Mac")…")
         } else {
             Status(
-                title: "\(target?.name ?? "Your Mac") does not answer",
+                title: "\(target.map { name($0.id) } ?? "Your Mac") does not answer",
                 detail:
                     "The request was probably answered or has expired. If not, check that Tailscale is on. Still trying."
             ) { symbol("clock.badge.questionmark", .secondary) }
@@ -207,6 +235,7 @@ struct RequestsView: View {
     private static let goneText = "This request was answered, cancelled or has expired."
 
     private func warning(for id: String) -> String? {
+        if case .failed(let text, let request) = notice, request == id { return text }
         if !invalid.isEmpty { return invalidText }
         switch notice {
         case .gone: return "The request you opened is not waiting any more. This is another one."
@@ -256,11 +285,10 @@ struct RequestsView: View {
             invalid.insert(mac.id)
             if waiting.isEmpty { notice = .invalid }
         } else {
-            // A Mac that does not answer says nothing about what it sent before.
-            if r != nil { invalid.remove(mac.id) }
+            invalid.remove(mac.id)
             switch notice {
             case .invalid:
-                if invalid.isEmpty { notice = nil }
+                if !waiting.isEmpty { notice = nil }
             case .failed, .gone:
                 // Keep the reason readable until there is something new to decide.
                 if waiting.contains(where: { !before.contains($0.id) }) { notice = nil }
@@ -272,25 +300,13 @@ struct RequestsView: View {
             if let w = waiting.first(where: { $0.mac == mac.id && $0.request.id == tap.request }) {
                 current = w.id
                 push.opened = nil
-            } else if r != nil, tap.mac != nil {
+            } else if r != nil {
                 if notice != .invalid { notice = .gone }
                 push.opened = nil
             }
         }
         // Only a Mac that saved the pairing can answer under it.
-        if r != nil, var now = macs.first(where: { $0.id == mac.id }), now.confirmed == false {
-            now.confirmed = true
-            rename(now)
-        }
-        // Only for a pairing made without a name. A Mac cannot rename itself later,
-        // and so cannot start to look like another one of yours.
-        if let said = Pairing.label(r?["name"] as? String),
-            var now = macs.first(where: { $0.id == mac.id }),
-            now.reported == nil, Pairing.label(now.pairing.name) == nil
-        {
-            now.reported = said
-            rename(now)
-        }
+        if r != nil { answeredBy(mac, r?["name"] as? String) }
         if r?["push"] as? Bool == true, push.address == nil { await push.enable() }
     }
 
@@ -302,7 +318,7 @@ struct RequestsView: View {
                 let names = w.request.items.map(\.name).joined(separator: ", ")
                 msg = try await mac.approve(
                     w.request, text: w.text, ttl: ttl,
-                    reason: "Approve \(names) on \(mac.name) — \(windowText(ttl))")
+                    reason: "Approve \(names) on \(name(mac.id)) — \(windowText(ttl))")
             } else {
                 msg = ["op": "deny", "id": w.request.id]
             }
@@ -313,11 +329,12 @@ struct RequestsView: View {
                 notice = ttl == nil ? .denied : .approved
             } else {
                 let why = r["error"] as? String ?? "unknown error"
-                notice = .failed("The Mac refused: \(why)", request: nil)
+                notice = .failed("\(name(mac.id)) refused: \(why)", request: nil)
             }
         } catch {
             let what = ttl == nil ? "Not denied" : "Not approved"
-            notice = .failed("\(what): \(error.localizedDescription)", request: w.id)
+            notice = .failed(
+                "\(what) on \(name(mac.id)): \(error.localizedDescription)", request: w.id)
         }
     }
 }

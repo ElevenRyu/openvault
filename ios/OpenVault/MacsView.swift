@@ -5,7 +5,7 @@ import SwiftUI
 struct MacsView: View {
     let macs: [Enrollment]
     let add: (Enrollment) -> Void
-    let rename: (Enrollment) -> Void
+    let rename: (String, String?) -> Void
     let remove: (Enrollment) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var adding = false
@@ -53,10 +53,8 @@ struct MacsView: View {
             .alert("Name of this Mac", isPresented: present($renaming), presenting: renaming) { mac in
                 TextField("Name", text: $name)
                 Button("Save") {
-                    var m = mac
                     // Empty: back to the name the Mac reports.
-                    m.custom = Pairing.label(name)
-                    rename(m)
+                    rename(mac.id, Pairing.label(name))
                 }
                 Button("Cancel", role: .cancel) {}
             }

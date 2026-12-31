@@ -79,7 +79,9 @@ struct PairView: View {
                     .accessibilityIdentifier("code")
                     .panel()
                 if let old = replaced(by: enrollment) {
-                    Text("This replaces the pairing with \(old.name), which has the same address.")
+                    Text(
+                        "This replaces the pairing with \(old.name), which has the same address. The old one stops working here at once, so finish pairing on the Mac."
+                    )
                         .font(.subheadline).foregroundStyle(.orange)
                 }
                 errorText

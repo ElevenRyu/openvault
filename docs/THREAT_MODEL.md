@@ -210,8 +210,9 @@ Tests: `tests/session.rs`, `session::tests`.
 `openvault phone enroll` pairs one iPhone running the app in `ios/`; that iPhone can be
 paired with several Macs, each with its own Secure Enclave keys, pairing key and address.
 An answer is signed with the keys of the Mac that asked and sent only to it. The app names
-a Mac as it called itself at pairing, or as you rename it, so a Mac cannot later pose as
-another one. From then on
+a Mac as it called itself at pairing (for a pairing made by an earlier version, at its first
+answer), or as you rename it, and adds the address when two names are equal. A Mac cannot
+rename itself later. From then on
 a request that is not covered by a grant goes to the phone (and, if someone could
 be at the Mac, to Touch ID at the same time; the first answer wins).
 

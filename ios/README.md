@@ -38,7 +38,9 @@ xcodebuild -project OpenVault.xcodeproj -scheme OpenVault -destination generic/p
 
 Without it (the capability button alone) notifications work, but carry no Mac name. It is
 not on by default because the app could then not be signed with a free account. A bundle
-identifier of your own goes into the build setting `OPENVAULT_ID`.
+identifier of your own goes into the build setting `OPENVAULT_ID`. A script that passed
+`CODE_SIGN_ENTITLEMENTS` must use `PUSH_ENTITLEMENTS` instead: the former would also give the
+notification extension the app's private Keychain group.
 If you switch to another team, the app loses its pairings: `openvault phone remove` on
 each Mac, then pair again.
 
