@@ -1,0 +1,205 @@
+//! `openvault update`, against throwaway repositories and install directories.
+//! The fixture is a tiny crate named `openvault`, so cargo really builds it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use assert_cmd::Command as Cli;
+use openvault::update::{build, fetch, install, new_commits, Source, Workspace};
+use predicates::str::contains;
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+const MAIN: &str = r#"fn main() {
+    println!("openvault 9.9.9 ({})", option_env!("OPENVAULT_BUILD_COMMIT").unwrap_or("unknown"));
+}
+"#;
+
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let f = Fixture {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let repo = f.repo();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"openvault\"\nversion = \"9.9.9\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"openvault\"\nversion = \"9.9.9\"\n",
+        )
+        .unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        f.commit(MAIN, "first");
+        f
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    fn commit(&self, main_rs: &str, message: &str) -> String {
+        let repo = self.repo();
+        fs::write(repo.join("src/main.rs"), main_rs).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &["commit", "--quiet", "--allow-empty", "-m", message],
+        );
+        git(&repo, &["rev-parse", "HEAD"])
+    }
+
+    fn source(&self) -> Source {
+        Source {
+            url: format!("file://{}", self.repo().display()),
+            protocol: "file",
+        }
+    }
+
+    fn work(&self) -> Workspace {
+        Workspace::new(&self.dir.path().join("cache")).unwrap()
+    }
+
+    /// An install directory holding the "old version".
+    fn installed(&self) -> PathBuf {
+        let bin = self.dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for n in ["openvault", "ov"] {
+            fs::write(bin.join(n), "old").unwrap();
+        }
+        bin.join("openvault")
+    }
+}
+
+#[test]
+fn builds_the_exact_commit_of_main_and_swaps_both_names() {
+    let f = Fixture::new();
+    let old = git(&f.repo(), &["rev-parse", "HEAD"]);
+    let new = f.commit(MAIN, "second \u{1b}[31mred");
+    let exe = f.installed();
+
+    let work = f.work();
+    let got = fetch(&f.source(), &work).unwrap();
+    assert_eq!(got.head, new);
+    let commits = new_commits(&f.source(), &got, &old).unwrap().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert!(!commits[0].contains('\u{1b}'), "{commits:?}");
+    let built = build(&f.source(), &work, &got).unwrap();
+    install(&built, &exe).unwrap();
+
+    for n in ["openvault", "ov"] {
+        let out = Command::new(exe.with_file_name(n)).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&new));
+    }
+    let left: Vec<_> = fs::read_dir(exe.parent().unwrap()).unwrap().collect();
+    assert_eq!(left.len(), 2, "no temporary files remain");
+    let dir = work.dir.clone();
+    drop(work);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn nothing_new_when_already_current() {
+    let f = Fixture::new();
+    let work = f.work();
+    let got = fetch(&f.source(), &work).unwrap();
+    let head = got.head.clone();
+    assert_eq!(new_commits(&f.source(), &got, &head).unwrap(), Some(vec![]));
+    assert_eq!(new_commits(&f.source(), &got, "unknown").unwrap(), None);
+}
+
+#[test]
+fn rewritten_history_is_not_an_update() {
+    let f = Fixture::new();
+    let installed = f.commit(MAIN, "installed");
+    git(&f.repo(), &["reset", "--quiet", "--hard", "HEAD~1"]);
+    f.commit(MAIN, "something else");
+    let work = f.work();
+    let got = fetch(&f.source(), &work).unwrap();
+    let e = new_commits(&f.source(), &got, &installed).unwrap_err();
+    assert!(e.to_string().contains("does not contain"), "{e}");
+}
+
+#[test]
+fn failed_build_or_wrong_binary_is_never_returned_for_install() {
+    for (main_rs, why) in [
+        ("fn main() { nonsense }", "build failed"),
+        (
+            "fn main() { println!(\"openvault 9.9.9 (other)\") }",
+            "expected commit",
+        ),
+        ("fn main() { std::process::exit(1) }", "run the new binary"),
+    ] {
+        let f = Fixture::new();
+        f.commit(main_rs, "bad");
+        let work = f.work();
+        let got = fetch(&f.source(), &work).unwrap();
+        let e = build(&f.source(), &work, &got).unwrap_err();
+        assert!(e.to_string().contains(why), "{e:#}");
+    }
+}
+
+#[test]
+fn a_failed_install_leaves_the_old_binaries() {
+    let f = Fixture::new();
+    let exe = f.installed();
+    assert!(install(&f.dir.path().join("missing"), &exe).is_err());
+    assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+    assert_eq!(fs::read_to_string(exe.with_file_name("ov")).unwrap(), "old");
+}
+
+#[test]
+fn only_the_allowed_transport_is_used() {
+    let f = Fixture::new();
+    let official = Source::official();
+    assert!(official
+        .url
+        .starts_with("https://github.com/ElevenRyu/openvault"));
+    assert_eq!(official.protocol, "https");
+    let downgraded = Source {
+        url: f.source().url,
+        protocol: "https",
+    };
+    assert!(fetch(&downgraded, &f.work()).is_err());
+}
+
+/// Agents run commands without a terminal (the MCP `run` tool included): they are
+/// refused before anything is fetched.
+#[test]
+fn update_needs_a_terminal() {
+    let d = tempfile::tempdir().unwrap();
+    Cli::cargo_bin("openvault")
+        .unwrap()
+        .env("HOME", d.path())
+        .env("OPENVAULT_HOME", d.path().join("vault"))
+        .arg("update")
+        .write_stdin("y\n")
+        .assert()
+        .failure()
+        .stderr(contains("only a person at a terminal"));
+    assert!(!d.path().join(".cache").exists());
+}

@@ -39,6 +39,7 @@ the tests that prove each property, and the explicit non-goals.
 | Phone approval bound to one request | names authenticated by per-item HPKE wraps, answer sealed to a one-time key and signed after Face ID; fails closed; tailnet address only | `tests/phone.rs`, `phone::tests` |
 | Synced folder is untrusted | sealed records, local trust anchors, version vectors, explicit deletions; conflicts are kept | `tests/sync.rs`, `sync::tests` |
 | Only approved Macs | one-time code authenticates both directions, Touch ID to approve, keys sealed to the new Mac's Secure Enclave; removal changes all keys | `nobody_joins_without_the_code_and_a_swapped_key_is_refused`, `a_new_mac_does_not_accept_a_vault_from_someone_else`, `removing_a_mac_changes_every_key` |
+| Self-update is safe to fail and human only | fixed HTTPS source, exact commit built locally, no downgrade, atomic swap; terminal + Touch ID | `tests/update.rs` |
 | Supply chain | `cargo deny`, `cargo audit`, unsafe confined, reproducible build, static musl binary | CI jobs `supply-chain`, `reproducible`, `static-linux` |
 
 ## Verifying a build

@@ -100,6 +100,7 @@ static on Linux).
 | `openvault phone enroll\|status\|sync\|notify\|remove` | Approve from your iPhone with Face ID. |
 | `openvault sync …`, `openvault mac …` | [Use the vault on all your Macs](#use-it-on-all-your-macs-icloud-drive). |
 | `openvault mcp` | MCP stdio server for agents. |
+| `openvault update [--check]` | [Update](#updating) to the latest `main`. Humans only. |
 
 `ov` is a short alias for `openvault`.
 
@@ -264,14 +265,42 @@ plaintext — `--shred` overwrites and deletes the file afterwards.
 
 ## Updating
 
-Run the install command again with `--force`, then at the Mac, with the screen unlocked:
+At the Mac, in a terminal:
 
-1. `openvault lock` ends the previous version's agent.
-2. `openvault ls`: macOS asks once whether the new version may use the Keychain item
-   `openvault.meta`. Enter your login password and choose **Always Allow**. Until then
-   every command, including the MCP server, waits for that answer.
-3. Restart agent sessions that were already running; their MCP servers are still the
+```sh
+openvault update            # shows the installed and latest commit, asks, then Touch ID
+openvault update --check    # only shows them
+```
+
+Whatever is merged to `main` is the release; there are no tags to publish. `update`
+fetches `main` over HTTPS from this repository, builds that exact commit on your Mac
+with the committed `Cargo.lock`, checks that the new binary runs and reports the commit,
+and only then swaps it in. If anything fails, the installed version stays. It does
+nothing when you are already current. It needs `git` and `cargo` on your `PATH`.
+
+Only a person can do it: it refuses to run without a terminal (so agents and the MCP
+server can't), and asks for Touch ID or your passphrase.
+
+After an update:
+
+1. macOS asks once whether the new build may use the Keychain item `openvault.meta`
+   (`update` triggers the question while you are there). Enter your login password and
+   choose **Always Allow**. This happens after every update: the build is ad-hoc signed,
+   so macOS treats each one as a new program. The Secure Enclave key is not affected.
+2. Restart agent sessions that were already running; their MCP servers are still the
    old version.
+
+**Once, if your version has no `update` command** (`openvault update` says
+"unrecognized subcommand"), run this, then `openvault lock` and `openvault ls`, and
+choose **Always Allow**:
+
+```sh
+cargo install --locked --force --git https://github.com/ElevenRyu/openvault openvault
+```
+
+`cargo install --list` keeps showing the commit cargo installed; `openvault --version`
+shows the one you are running. What you trust when you update:
+[threat model](docs/THREAT_MODEL.md#updating-openvault-update).
 
 ## Threat model (summary)
 

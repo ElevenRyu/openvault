@@ -18,5 +18,6 @@ pub mod run;
 pub mod session;
 pub mod sync;
 pub mod unlock;
+pub mod update;
 pub mod util;
 pub mod vault;

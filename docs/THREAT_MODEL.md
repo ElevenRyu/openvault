@@ -169,6 +169,29 @@ Exports come from elsewhere and are parsed by code that holds your keys:
 * Secure Enclave support uses the external `age-plugin-se` binary from your
   `PATH`; its integrity is your package manager's responsibility.
 
+### Updating (`openvault update`)
+
+An update replaces the program that opens your secrets, so it is the sharpest edge of
+the supply chain.
+
+**What you trust:** GitHub's TLS certificate and hosting, whoever can push to `main` of
+`ElevenRyu/openvault` (merging is releasing: there is no separate signature or review
+gate on your Mac), the crates pinned in `Cargo.lock`, and your own `git` and `cargo`.
+
+| Control | Detail |
+|---|---|
+| One source | a fixed HTTPS URL; no flag or environment variable changes it; user and system git config (`url.insteadOf`) is ignored |
+| Exact commit | the commit shown is the one checked out and built (`cargo install --locked`); no binaries are downloaded |
+| No silent downgrade | `main` must contain the installed commit, so rewritten history is refused |
+| Fail closed | the new binary must run and report that commit; only then an atomic rename replaces the old one |
+| Private build | a 0700 directory under `~/.cache/openvault`; `RUSTFLAGS`, `RUSTC_WRAPPER` and `GIT_*` are not passed on |
+| A person decides | needs a terminal, a typed `y` and Touch ID / passphrase; there is no MCP tool |
+
+**Not covered:** a stolen GitHub account or a malicious merge ships to you on your next
+update. Protect `main` (2FA, required reviews and checks), and read the listed commits
+before you answer. Code already running as you can replace the binary without
+`openvault update`, so the human gate only stops an agent from using this command.
+
 ## Grants (approve an item once, use it for a while)
 
 Approving a secret opens **that secret, in that project, for a limited time**.
