@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use assert_cmd::Command as Cli;
-use openvault::release::{download, fetch, is_published, verify, Channel, Publisher, OFFICIAL};
+use openvault::release::{
+    download, find, is_published, official, signed_by, verify, Channel, Publisher, Version, TEAM,
+};
+use openvault::sign::IDENTIFIER;
 use predicates::str::contains;
 
 fn codesign(args: &[&str], file: &Path) -> String {
@@ -27,25 +30,30 @@ fn codesign(args: &[&str], file: &Path) -> String {
 fn ad_hoc(dir: &Path) -> PathBuf {
     let file = dir.join("published");
     fs::copy(assert_cmd::cargo::cargo_bin("openvault"), &file).unwrap();
-    let args = [
-        "--force",
-        "--sign",
-        "-",
-        "--identifier",
-        OFFICIAL.identifier,
-    ];
+    let args = ["--force", "--sign", "-", "--identifier", IDENTIFIER];
     codesign(&args, &file);
     file
 }
 
-/// Offer `file` the way a release is offered, and return why it is refused.
-fn refused(file: &Path) -> String {
-    let channel = Channel {
+fn offer(file: &Path) -> Channel {
+    Channel {
         url: format!("file://{}", file.display()),
         protocol: "file",
-    };
+    }
+}
+
+fn v(c: char, build: u64) -> Version {
+    Version {
+        commit: c.to_string().repeat(40),
+        build,
+    }
+}
+
+/// Offer `file` the way a release is offered, and return why it is refused.
+fn refused(file: &Path) -> String {
     let to = file.with_extension("downloaded");
-    format!("{:#}", fetch(&channel, &OFFICIAL, &to).unwrap_err())
+    let found = find(&offer(file), official, &v('a', 1), true, &to);
+    format!("{:#}", found.err().expect("it was accepted"))
 }
 
 #[test]
@@ -53,8 +61,85 @@ fn an_ad_hoc_signature_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let file = ad_hoc(d.path());
     let e = refused(&file);
-    assert!(e.contains("not signed by openvault's publisher"), "{e}");
-    assert!(!is_published(&file).unwrap());
+    assert!(e.contains("not signed by its publisher"), "{e}");
+    assert!(!is_published(&file, &Publisher::official()).unwrap());
+}
+
+/// The right signature is not enough: a build that was only signed with the
+/// publisher's key is no published version. Here the "publisher" is anybody who uses
+/// our identifier, so that an ad hoc signature is the right one.
+#[test]
+fn a_program_that_is_not_notarized_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let file = ad_hoc(d.path());
+    let anybody = Publisher {
+        name: "anybody".into(),
+        requirement: format!("identifier \"{IDENTIFIER}\""),
+    };
+    assert!(signed_by(&file, &anybody).unwrap());
+    let e = verify(&file, &anybody).unwrap_err().to_string();
+    assert!(e.contains("notarized"), "{e}");
+    assert!(!is_published(&file, &anybody).unwrap());
+}
+
+/// A stand-in for a genuine program, for the steps after the signature check.
+fn program(path: &Path, v: &Version) {
+    let text = format!(
+        "#!/bin/sh\n# genuine\necho 'openvault 0.1.0 build {} ({})'\n",
+        v.build, v.commit
+    );
+    fs::write(path, text).unwrap();
+}
+
+fn genuine(file: &Path) -> anyhow::Result<()> {
+    let text = fs::read_to_string(file)?;
+    anyhow::ensure!(text.contains("# genuine"), "not genuine");
+    Ok(())
+}
+
+#[test]
+fn a_genuine_but_older_release_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let (file, to) = (d.path().join("published"), d.path().join("to"));
+    let look = |installed: &Version, published| {
+        find(&offer(&file), genuine, installed, published, &to).map(|u| u.is_some())
+    };
+    program(&file, &v('b', 5));
+    for installed in [v('a', 6), v('a', 5)] {
+        let e = look(&installed, true).unwrap_err().to_string();
+        assert!(e.contains("not newer"), "{e}");
+    }
+    assert!(look(&v('a', 4), true).unwrap());
+    assert!(!look(&v('b', 5), true).unwrap());
+    assert!(look(&v('b', 5), false).unwrap(), "built here: switch");
+}
+
+/// Between the check and the answer to "install this?" the file can change.
+#[test]
+fn what_is_installed_is_checked_again() {
+    let d = tempfile::tempdir().unwrap();
+    let (file, to) = (d.path().join("published"), d.path().join("to"));
+    let bin = d.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let exe = bin.join("openvault");
+    fs::write(&exe, "old").unwrap();
+    program(&file, &v('b', 5));
+    let update = find(&offer(&file), genuine, &v('a', 4), true, &to)
+        .unwrap()
+        .unwrap();
+
+    fs::write(&to, "#!/bin/sh\n").unwrap();
+    let e = format!("{:#}", update.install(&exe).unwrap_err());
+    assert!(e.contains("not genuine"), "{e}");
+    program(&to, &v('c', 3));
+    let e = format!("{:#}", update.install(&exe).unwrap_err());
+    assert!(e.contains("not the version you were asked about"), "{e}");
+    assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+    assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+
+    program(&to, &v('b', 5));
+    update.install(&exe).unwrap();
+    assert!(fs::read_to_string(&exe).unwrap().contains("# genuine"));
 }
 
 #[test]
@@ -116,19 +201,14 @@ fn another_developers_notarized_program_is_refused() {
     };
     // The same checks accept it for its own publisher: so what refuses it below is
     // the team or the identifier, not a check that nothing can pass.
-    let its_own = Publisher {
-        team: &team,
-        identifier: &identifier,
-    };
+    let its_own = Publisher::developer_id(&team, &identifier);
     verify(&file, &its_own).unwrap();
+    assert!(is_published(&file, &its_own).unwrap());
 
-    let e = verify(&file, &OFFICIAL).unwrap_err().to_string();
+    let e = official(&file).unwrap_err().to_string();
     assert!(e.contains(&format!("(team {team})")), "{e}");
-    for (team, identifier) in [
-        (OFFICIAL.team, identifier.as_str()),
-        (team.as_str(), OFFICIAL.identifier),
-    ] {
-        let e = verify(&file, &Publisher { team, identifier }).unwrap_err();
+    for (team, identifier) in [(TEAM, identifier.as_str()), (team.as_str(), IDENTIFIER)] {
+        let e = verify(&file, &Publisher::developer_id(team, identifier)).unwrap_err();
         assert!(e.to_string().contains("not signed by"), "{e}");
     }
 }

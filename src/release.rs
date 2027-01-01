@@ -6,7 +6,7 @@
 //! nothing here trusts where the file came from, only what Apple and the
 //! publisher's key say about it. The file is not run before that.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -42,30 +42,40 @@ impl Channel {
 }
 
 /// Who must have signed a program.
-pub struct Publisher<'a> {
-    pub team: &'a str,
-    pub identifier: &'a str,
+pub struct Publisher {
+    /// For messages.
+    pub name: String,
+    /// In Apple's code signing requirement language, without the notarization.
+    pub requirement: String,
 }
 
 /// The Apple team that publishes openvault.
-pub const OFFICIAL: Publisher<'static> = Publisher {
-    team: "5KN84G3HTQ",
-    identifier: sign::IDENTIFIER,
-};
+pub const TEAM: &str = "5KN84G3HTQ";
 
-impl Publisher<'_> {
-    /// "Developer ID Application, of this team", in Apple's requirement language.
-    /// The two fields are Apple's markers of its Developer ID authority and of a
-    /// Developer ID Application certificate: a development certificate of the same
-    /// team, which Xcode hands out freely, does not have them.
-    fn requirement(&self) -> String {
-        format!(
-            "identifier \"{}\" and anchor apple generic \
-             and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
-             and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
-             and certificate leaf[subject.OU] = \"{}\"",
-            self.identifier, self.team
-        )
+impl Publisher {
+    /// A "Developer ID Application" certificate of `team`. The two fields are Apple's
+    /// markers of its Developer ID authority and of such a certificate: a development
+    /// certificate of the same team, which Xcode hands out freely, does not have them.
+    pub fn developer_id(team: &str, identifier: &str) -> Self {
+        Publisher {
+            name: format!("Developer ID of team {team}, as {identifier}"),
+            requirement: format!(
+                "identifier \"{identifier}\" and anchor apple generic \
+                 and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+                 and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+                 and certificate leaf[subject.OU] = \"{team}\""
+            ),
+        }
+    }
+
+    pub fn official() -> Self {
+        Self::developer_id(TEAM, sign::IDENTIFIER)
+    }
+
+    /// `scripts/publish.sh --rehearse`: the same key and the same notarization, under a
+    /// name that no installed openvault accepts as an update or for its Keychain items.
+    pub fn rehearsal() -> Self {
+        Self::developer_id(TEAM, &format!("{}.rehearsal", sign::IDENTIFIER))
     }
 }
 
@@ -107,33 +117,42 @@ pub fn verify(file: &Path, publisher: &Publisher) -> Result<()> {
             text.trim()
         );
     }
-    let signed = format!("-R={}", publisher.requirement());
-    if !codesign(&[&signed], file)?.0 {
+    if !signed_by(file, publisher)? {
         let by = match sign::signature(file)? {
             Some(s) => format!("{} (team {})", s.authority, s.team),
             None => "nobody that Apple knows".into(),
         };
         bail!(
-            "it is not signed by openvault's publisher (Developer ID of team {}), but by {by}",
-            publisher.team
+            "it is not signed by its publisher ({}), but by {by}",
+            publisher.name
         );
     }
-    // `--check-notarization` only makes codesign ask online; on its own it succeeds
-    // without a ticket too. The requirement is what decides.
-    let notarized = format!("{signed} and notarized");
-    if !codesign(&["--check-notarization", &notarized], file)?.0 {
+    if !notarized(file)? {
         bail!("Apple does not confirm that it is notarized (this needs the internet; try again later)");
     }
     Ok(())
 }
 
-/// Whether the program at `path` is a published one. Works offline.
-pub fn is_published(path: &Path) -> Result<bool> {
-    let signed = format!("-R={}", OFFICIAL.requirement());
-    Ok(cfg!(target_os = "macos") && codesign(&[&signed], path)?.0)
+/// `--check-notarization` only makes codesign ask online; on its own it succeeds
+/// without a ticket too. The requirement is what decides.
+fn notarized(file: &Path) -> Result<bool> {
+    Ok(codesign(&["--check-notarization", "-R=notarized"], file)?.0)
 }
 
-#[derive(Debug, PartialEq)]
+/// Whether `file` is intact and has the signature of `publisher`. Works offline, and
+/// says nothing about notarization: whoever has the key can sign any build.
+pub fn signed_by(file: &Path, publisher: &Publisher) -> Result<bool> {
+    let signed = format!("-R={}", publisher.requirement);
+    Ok(cfg!(target_os = "macos") && codesign(&[&signed], file)?.0)
+}
+
+/// Whether the program at `path` is a version that `publisher` published, and not
+/// just something built with the same key. Asks Apple online.
+pub fn is_published(path: &Path, publisher: &Publisher) -> Result<bool> {
+    Ok(signed_by(path, publisher)? && notarized(path)?)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Version {
     pub commit: String,
     pub build: u64,
@@ -182,12 +201,54 @@ pub fn version(file: &Path) -> Result<Version> {
         .with_context(|| format!("the new binary does not say which build it is: {text:?}"))
 }
 
-/// Download the latest published program to `to` and verify it. Whatever is wrong
-/// with it, the error comes before the file is run or can be installed.
-pub fn fetch(channel: &Channel, publisher: &Publisher, to: &Path) -> Result<Version> {
+/// Finds out whether a file is a genuine published program, without running it.
+pub type Check = fn(&Path) -> Result<()>;
+
+/// The only check the command line uses.
+pub fn official(file: &Path) -> Result<()> {
+    verify(file, &Publisher::official())
+}
+
+/// A downloaded program that is genuine and newer than the installed one. Only
+/// [`find`] makes one, so nothing else can be installed as an update.
+pub struct Update {
+    file: PathBuf,
+    check: Check,
+    pub version: Version,
+}
+
+/// Download the latest published program to `to` and decide whether it is an update.
+/// `None`: it is installed already. Whatever is wrong with it is an error, and comes
+/// before the file is run.
+pub fn find(
+    channel: &Channel,
+    check: Check,
+    installed: &Version,
+    published: bool,
+    to: &Path,
+) -> Result<Option<Update>> {
     download(channel, to)?;
-    verify(to, publisher).context("the downloaded program is not installed")?;
-    version(to)
+    check(to).context("the downloaded program is not installed")?;
+    let new = version(to)?;
+    Ok(is_update(installed, published, &new)?.then(|| Update {
+        file: to.into(),
+        check,
+        version: new,
+    }))
+}
+
+impl Update {
+    /// Swap it in for `exe`. Time has passed since [`find`]: somebody had to answer.
+    /// So the copy that is about to get its name is checked once more.
+    pub fn install(&self, exe: &Path) -> Result<()> {
+        update::install(&self.file, exe, |copy| {
+            (self.check)(copy)?;
+            if version(copy)? != self.version {
+                bail!("it is not the version you were asked about");
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Whether `new` should replace the installed program. An old release is signed and
@@ -242,7 +303,10 @@ mod tests {
     #[test]
     fn the_installer_asks_for_the_same_signature() {
         let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let rule = format!("requirement='{} and notarized'", OFFICIAL.requirement());
+        let rule = format!(
+            "requirement='{} and notarized'",
+            Publisher::official().requirement
+        );
         let installer = include_str!("../install.sh");
         assert!(words(installer).contains(&words(&rule)));
         assert!(installer.contains(&Channel::official().url));

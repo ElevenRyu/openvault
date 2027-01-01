@@ -47,11 +47,25 @@ main() {
   # The session agent only serves the program that started it.
   [ -z "$found" ] || "$found" lock 2>/dev/null || true
   mv -f "$new" "$target"
-  # `ov` is the same program: a copy of the old version must not stay behind. Some
-  # other program of that name is left alone.
-  case $("$dir/ov" --version 2>/dev/null || command -v ov || true) in
-    "" | "openvault "*) ln -sf openvault "$dir/ov" ;;
-  esac
+  # `ov` is the same program: a copy of the old version must not stay behind, here or
+  # elsewhere on the PATH. Some other program of that name is left alone.
+  [ -e "$dir/ov" ] || [ -n "$(command -v ov)" ] || ln -sf openvault "$dir/ov"
+  old_ifs=$IFS
+  IFS=:
+  for d in $dir $PATH; do
+    for name in ov openvault; do
+      other=$d/$name
+      [ -x "$other" ] && [ ! "$other" -ef "$target" ] || continue
+      case $("$other" --version </dev/null 2>/dev/null) in "openvault "*) ;; *) continue ;; esac
+      if [ "$d" = "$dir" ]; then link=openvault; else link=$target; fi
+      if [ "$name" = ov ] && ln -sf "$link" "$other" 2>/dev/null; then
+        echo "Linked $other to the new version"
+      else
+        echo "install: $other is another, older openvault; delete it" >&2
+      fi
+    done
+  done
+  IFS=$old_ifs
   echo "Installed $target"
   "$target" --version
   if [ -z "$found" ]; then

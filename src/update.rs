@@ -314,7 +314,8 @@ pub fn build(source: &Source, work: &Workspace, fetched: &Fetched) -> Result<Pat
 /// Put `built` in place of the running program `exe`, and of its `ov` / `openvault`
 /// sibling. With both there, `ov` becomes a link to `openvault`: one rename then
 /// changes both, so an interrupted install cannot leave two versions behind.
-pub fn install(built: &Path, exe: &Path) -> Result<()> {
+/// `check` sees the very file that will be renamed, before anything is replaced.
+pub fn install(built: &Path, exe: &Path, check: impl Fn(&Path) -> Result<()>) -> Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let dir = exe.parent().context("the program has no directory")?;
     // Replace regular files only: a symlink is somebody's own arrangement.
@@ -329,6 +330,7 @@ pub fn install(built: &Path, exe: &Path) -> Result<()> {
     // Stage everything before the first rename, so a full disk changes nothing.
     let result = (|| -> Result<()> {
         fs::copy(built, &copy).with_context(|| format!("could not write to {}", dir.display()))?;
+        check(&copy).context("the file to install is not the one that was verified")?;
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))?;
         fs::File::open(&copy)?.sync_all()?;
         if link {

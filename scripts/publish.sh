@@ -3,7 +3,8 @@
 #
 #   scripts/publish.sh [COMMIT]             the head of main, or an older commit of it
 #   scripts/publish.sh --rehearse [COMMIT]  everything except the release, for any
-#                                           pushed commit; leaves the signed file
+#                                           pushed commit. Signed under another
+#                                           identifier, so that no Mac installs it
 #
 # Only for the publisher's Mac. It needs the Developer ID key in the login Keychain,
 # the App Store Connect key in openvault (Touch ID or the iPhone, once per run) and
@@ -25,7 +26,13 @@ say() { printf '\033[1m==> %s\033[0m\n' "$*" >&2; }
 die() { printf 'publish: %s\n' "$*" >&2; exit 1; }
 
 rehearse=
-if [ "${1:-}" = --rehearse ]; then rehearse=1; shift; fi
+if [ "${1:-}" = --rehearse ]; then
+  rehearse=1
+  # What is not merged and reviewed must not pass as an update, ever: a notarized
+  # file with the real identifier would.
+  identifier=$identifier.rehearsal
+  shift
+fi
 [ $# -le 1 ] || die "usage: scripts/publish.sh [--rehearse] [COMMIT]"
 case "${1:-}" in -*) die "unknown option $1" ;; esac
 [ "$(uname -sm)" = "Darwin arm64" ] || die "needs a Mac with Apple silicon"
@@ -37,15 +44,32 @@ identity=$(security find-identity -v -p codesigning |
   awk -v t="($team)\"" '/"Developer ID Application: / && index($0, t) { print $2; exit }')
 [ -n "$identity" ] || die "no Developer ID Application certificate of team $team in the Keychain"
 
-# Only for this process; `gh auth switch` would change every other project.
-GH_TOKEN=$(gh auth token --user "${repo%%/*}") || die "gh is not signed in as ${repo%%/*}"
-export GH_TOKEN
+# Only for the gh commands below: `gh auth switch` would change every other project,
+# and neither the build nor the new program should see the token.
+unset GH_TOKEN GITHUB_TOKEN
+token=$(gh auth token --user "${repo%%/*}") || die "gh is not signed in as ${repo%%/*}"
+gh() { GH_TOKEN=$token command gh "$@"; }
 
 work=$(mktemp -d)
 draft=
+# draft, public, none, or unknown
+state() {
+  local all
+  all=$(gh api --paginate "repos/$repo/releases" --jq '.[] | "\(.tag_name) \(.draft)"') || { echo unknown; return; }
+  case $(awk -v t="$1" '$1 == t { print $2; exit }' <<<"$all") in
+    true) echo draft ;;
+    false) echo public ;;
+    *) echo none ;;
+  esac
+}
 cleanup() {
+  # Look first: gh can fail after GitHub has done what it was asked.
   if [ -n "$draft" ]; then
-    gh release delete "$draft" -R "$repo" --yes >&2 || echo "publish: delete the draft $draft by hand" >&2
+    case $(state "$draft") in
+      draft) gh release delete "$draft" -R "$repo" --yes >&2 || echo "publish: delete the draft $draft by hand" >&2 ;;
+      none) ;;
+      *) echo "publish: $draft may be public; look at https://github.com/$repo/releases" >&2 ;;
+    esac
   fi
   rm -rf "$work"
 }
@@ -113,17 +137,16 @@ codesign --force --sign "$identity" --identifier "$identifier" \
   --options runtime --timestamp "$work/$asset"
 ditto -c -k "$work/$asset" "$work/$asset.zip"
 say "notarizing: approve the App Store Connect key with Touch ID or on the iPhone"
-(unset GH_TOKEN
-  openvault run --clean-env \
-    --only "ASC_KEY_P8=appstore-connect/key-$(tr '[:upper:]' '[:lower:]' <<<"$notary_key")" -- \
-    /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip")
+openvault run --clean-env \
+  --only "ASC_KEY_P8=appstore-connect/key-$(tr '[:upper:]' '[:lower:]' <<<"$notary_key")" -- \
+  /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip"
 
 # The program's own check, the one `openvault update` makes on the other Macs. Apple
 # may need a moment before it hands out the ticket.
 check() {
   local said i
   for i in 1 2 3 4 5 6 7 8; do
-    if said=$("$work/$asset" __verify-release "$1"); then
+    if said=$("$work/$asset" __verify-release ${rehearse:+--rehearsal} "$1"); then
       [ "$said" = "$commit (build ${tag##*-})" ] || die "the program says it is $said"
       return 0
     fi
@@ -138,7 +161,8 @@ ln -s "$bin" "$work/$asset"
 say "signed, notarized and verified: $bin"
 cat "$out/SHA256SUMS"
 if [ -n "$rehearse" ]; then
-  say "rehearsal done; nothing was published"
+  ! "$bin" __verify-release "$bin" 2>/dev/null || die "a rehearsal passes as an update; delete $bin"
+  say "rehearsal done: \`openvault update\` refuses this file, and nothing was published"
   exit 0
 fi
 
@@ -161,7 +185,8 @@ mkdir "$work/draft"
 gh release download "$tag" -R "$repo" -D "$work/draft"
 cmp "$bin" "$work/draft/$asset" && cmp "$out/SHA256SUMS" "$work/draft/SHA256SUMS" ||
   die "GitHub stored something else"
-gh release edit "$tag" -R "$repo" --draft=false --latest >&2
+gh release edit "$tag" -R "$repo" --draft=false --latest >&2 ||
+  [ "$(state "$tag")" = public ] || die "could not publish $tag"
 draft=
 
 # Now the way every other Mac gets it.

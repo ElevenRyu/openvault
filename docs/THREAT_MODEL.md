@@ -195,6 +195,7 @@ source.** In detail:
 | Notarized | a ticket cannot be stapled to a bare program, so Apple is asked online each time; no answer means no update. Apple keeps a list of everything notarized for the team, so a program signed with a stolen key leaves a trace there |
 | No silent downgrade | the program carries its build number (how many commits lead to it) inside the signature; a release that is not newer than the installed version is refused, whoever offers it. A build that does not know its number (made from a shallow clone or without git) is told so instead |
 | One source | a fixed HTTPS URL, also after redirects; no flag, environment variable or `~/.curlrc` changes it |
+| Checked twice | before you are asked, and again on the copy in the install folder just before the rename, which must also be the version you were asked about |
 | Fail closed | an interrupted download or a failed check leaves the installed version; the swap is a rename, and `ov` is a link to `openvault` |
 
 The signing key is in the login Keychain of the publisher's Mac, where `codesign` may use it
@@ -204,6 +205,13 @@ given to GitHub Actions. `scripts/publish.sh` publishes only commits on `main` w
 and checks the public file again the way your Mac does. This is discipline of the publisher,
 not something your Mac can verify. If you want to verify it: build the commit that
 `openvault --version` names, or stay with `--from-source`.
+
+`scripts/publish.sh --rehearse` signs and notarizes commits that are not merged. It uses the
+identifier `io.github.elevenryu.openvault.rehearsal`, which neither `update` nor the Keychain
+items accept. What remains: such a file is a working, notarized program of the publisher's
+team, so macOS runs it without a warning if somebody is given it by other means; and only
+the script chooses the identifier, so whoever changes the script and gets the publisher to
+approve the notarization can make a real update out of any commit.
 
 `install.sh`, for the first installation, makes the same checks except for the age of the
 version. But it comes from `main` itself: that first time, you trust GitHub and its account.

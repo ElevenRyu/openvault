@@ -227,7 +227,12 @@ enum Cmd {
     Agent,
     /// Internal: check a downloaded program the way `update` does (scripts/publish.sh).
     #[command(name = "__verify-release", hide = true)]
-    VerifyRelease { file: PathBuf },
+    VerifyRelease {
+        file: PathBuf,
+        /// Expect the signature of `publish.sh --rehearse`.
+        #[arg(long)]
+        rehearsal: bool,
+    },
     /// Internal: Touch ID for a request that is also waiting on the phone.
     #[command(name = "__approve", hide = true)]
     Approve,
@@ -437,8 +442,13 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             Ok(0)
         }
         Cmd::Update { check, from_source } => cmd_update(check, from_source),
-        Cmd::VerifyRelease { file } => {
-            release::verify(&file, &release::OFFICIAL)?;
+        Cmd::VerifyRelease { file, rehearsal } => {
+            let publisher = if rehearsal {
+                release::Publisher::rehearsal()
+            } else {
+                release::Publisher::official()
+            };
+            release::verify(&file, &publisher)?;
             println!("{}", release::version(&file)?);
             Ok(0)
         }
@@ -498,7 +508,7 @@ fn cmd_sign(identity: &str) -> Result<i32> {
         bail!("`openvault sign` is only needed on macOS");
     }
     let exe = std::env::current_exe()?.canonicalize()?;
-    if release::is_published(&exe)? {
+    if release::is_published(&exe, &release::Publisher::official())? {
         bail!("this openvault is a published version and is signed already; your own signature would only replace its notarized one");
     }
     let question = format!("Sign {} with {identity:?}?", exe.display());
@@ -513,12 +523,12 @@ fn cmd_sign(identity: &str) -> Result<i32> {
         let copy = work.dir.join("openvault");
         std::fs::copy(&exe, &copy).context("could not copy openvault")?;
         let s = sign::sign(&copy, identity)?;
-        if release::is_published(&copy)? {
+        if release::signed_by(&copy, &release::Publisher::official())? {
             bail!("this certificate is for published versions, which are notarized too; use an Apple Development certificate");
         }
         // The agent of the old signature goes away.
         lock_agents(&person)?;
-        update::install(&copy, &exe)?;
+        update::install(&copy, &exe, |_| Ok(()))?;
         // It is installed: failing to stop an agent now is not a failure to sign.
         let _ = lock_agents(&person);
         Ok(s)
@@ -546,7 +556,7 @@ fn cmd_sign(identity: &str) -> Result<i32> {
 /// What `update` found, before it asks.
 enum Offer {
     /// A published program, downloaded and verified.
-    Release(PathBuf),
+    Release(release::Update),
     /// The latest `main`, to be built here.
     Source(update::Source, update::Fetched),
 }
@@ -590,21 +600,25 @@ fn cmd_update(check: bool, from_source: bool) -> Result<i32> {
     };
     let result = (|| -> Result<()> {
         let unchanged = "not updated; the installed version is unchanged";
-        let program = match &offer {
-            // Signed by the publisher: never signed again here.
-            Offer::Release(file) => file.clone(),
+        let built = match &offer {
+            Offer::Release(_) => None,
             Offer::Source(source, fetched) => {
                 let built = update::build(source, &work, fetched).context(unchanged)?;
                 if cfg!(target_os = "macos") {
                     keep_signature(&exe, &built).context(unchanged)?;
                 }
-                built
+                Some(built)
             }
         };
         // The old session agent only serves the old binary. Once more after the
         // swap, for one that started in between.
         lock_agents(&person)?;
-        update::install(&program, &exe)?;
+        match (&offer, built) {
+            (_, Some(built)) => update::install(&built, &exe, |_| Ok(()))?,
+            // Signed by the publisher: never signed again here.
+            (Offer::Release(update), None) => update.install(&exe).context(unchanged)?,
+            (Offer::Source(..), None) => unreachable!("a source is built above"),
+        }
         // It is installed: failing to stop an agent now is not a failed update.
         let _ = lock_agents(&person);
         Ok(())
@@ -650,13 +664,19 @@ fn cmd_update(check: bool, from_source: bool) -> Result<i32> {
 fn find_release(work: &update::Workspace, exe: &Path) -> Result<Option<(Offer, String)>> {
     let installed = release::Version::installed();
     println!("installed: {installed}");
-    let file = work.dir.join("openvault");
-    let new = release::fetch(&release::Channel::official(), &release::OFFICIAL, &file)?;
-    println!("latest:    {new}");
-    let published = release::is_published(exe)?;
-    if !release::is_update(&installed, published, &new)? {
+    let published = release::is_published(exe, &release::Publisher::official())?;
+    let found = release::find(
+        &release::Channel::official(),
+        release::official,
+        &installed,
+        published,
+        &work.dir.join("openvault"),
+    )?;
+    let Some(update) = found else {
         return Ok(None);
-    }
+    };
+    let new = update.version.clone();
+    println!("latest:    {new}");
     if installed.commit == new.commit {
         println!("\nThe installed version was built on this Mac; this is the published one.");
     } else if installed.build == 0 {
@@ -668,7 +688,7 @@ fn find_release(work: &update::Workspace, exe: &Path) -> Result<Option<(Offer, S
             update::short(&new.commit)
         );
     }
-    Ok(Some((Offer::Release(file), new.commit)))
+    Ok(Some((Offer::Release(update), new.commit)))
 }
 
 /// Fetch the latest `main`. `None` if it is installed already.
@@ -695,7 +715,7 @@ fn find_source(work: &update::Workspace) -> Result<Option<(Offer, String)>> {
 fn keep_signature(installed: &Path, built: &Path) -> Result<()> {
     // The publisher's own signature is for releases: a local build must not carry
     // it, not even on the Mac that holds the key.
-    if release::is_published(installed)? {
+    if release::signed_by(installed, &release::Publisher::official())? {
         eprintln!("openvault: this build replaces a published version and is not signed, so macOS will ask for the Keychain items again; see `openvault sign --help`");
         return Ok(());
     }
