@@ -143,11 +143,29 @@ openvault run --clean-env \
   /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip" || late=$?
 [ "$late" = 0 ] || [ "$late" = 3 ] || die "not notarized"
 
-# The program's own check, the one `openvault update` makes on the other Macs. Apple
-# may need a moment before it hands out the ticket.
+# Wait until Apple hands out the ticket, by asking its server the way `stapler` does.
+# Not with codesign: macOS remembers a "no" for a while, so asking too early makes the
+# real check below fail although the ticket is there. Needs no key, so when Apple takes
+# hours, as it can for a team's first programs, nobody has to approve anything again.
+cdhash=$(codesign -d -vvv "$work/$asset" 2>&1 | sed -n 's/^CDHash=//p')
+[ -n "$cdhash" ] || die "the signed program has no code hash"
+ticket() {
+  curl -q -fsS --proto '=https' -H 'Content-Type: application/json' \
+    -d "{\"records\":[{\"recordName\":\"2/2/$cdhash\"}]}" \
+    https://api.apple-cloudkit.com/database/1/com.apple.gk.ticket-delivery/production/public/records/lookup |
+    grep -q '"signedTicket"'
+}
+say "waiting for Apple's ticket, for up to a day"
+for ((n = 0; ; n++)); do
+  ! ticket || break
+  [ "$n" -lt 2880 ] || die "Apple still has no ticket for $cdhash"
+  sleep 30
+done
+
+# The program's own check, the one `openvault update` makes on the other Macs.
 check() {
   local said i
-  for ((i = 0; i < ${2:-8}; i++)); do
+  for i in 1 2 3 4 5 6 7 8; do
     if said=$("$work/$asset" __verify-release ${rehearse:+--rehearsal} "$1" 2>"$work/why"); then
       [ "$said" = "$commit (build ${tag##*-})" ] || die "the program says it is $said"
       return 0
@@ -157,14 +175,7 @@ check() {
   cat "$work/why" >&2
   return 1
 }
-tries=8
-if [ "$late" = 3 ]; then
-  # Now and then Apple takes hours, above all for a team's first programs. This needs no
-  # key, so nobody has to approve anything again.
-  say "Apple is taking its time; looking every 15 seconds for a day"
-  tries=5760
-fi
-check "$work/$asset" "$tries" || die "the signed program does not pass the check of \`openvault update\`"
+check "$work/$asset" || die "the signed program does not pass the check of \`openvault update\`"
 mv "$work/$asset" "$bin"
 ln -s "$bin" "$work/$asset"
 (cd "$out" && shasum -a 256 "$asset" >SHA256SUMS)
