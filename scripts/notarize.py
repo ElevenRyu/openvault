@@ -7,9 +7,6 @@
 comes from the environment (`openvault run` puts it there) and reaches openssl
 through a pipe, so it is never written to disk or passed as an argument.
 
-Exit status 3: Apple has the file but has not answered in time. Whether it is
-notarized by now can be asked without any key: `codesign --check-notarization`.
-
 API: https://developer.apple.com/documentation/notaryapi
 """
 
@@ -17,6 +14,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import subprocess
@@ -27,7 +25,9 @@ import urllib.parse
 import urllib.request
 
 API = "https://appstoreconnect.apple.com/notary/v2/submissions"
-WAIT_SECONDS = 30 * 60
+# Usually minutes, but it can be hours for a team's first programs. Only this API says
+# that Apple rejected something, so the key stays in this process until it answers.
+WAIT_SECONDS = 24 * 60 * 60
 
 
 def b64(data):
@@ -130,15 +130,14 @@ def main():
     status, deadline = "In Progress", time.monotonic() + WAIT_SECONDS
     while status == "In Progress":
         if time.monotonic() > deadline:
-            print(f"notarize: no answer yet for submission {submission}", flush=True)
-            sys.exit(3)
+            sys.exit(f"notarize: no answer yet for submission {submission}")
         time.sleep(10)
         try:
             status = api("/" + submission)["data"]["attributes"]["status"]
         except urllib.error.HTTPError as e:
             if e.code < 500:
                 raise
-        except urllib.error.URLError:
+        except (OSError, http.client.HTTPException):
             pass  # the network went away for a moment
     print(f"notarize: {status}", flush=True)
 

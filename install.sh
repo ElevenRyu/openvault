@@ -16,6 +16,11 @@ requirement='identifier "io.github.elevenryu.openvault" and anchor apple generic
 
 die() { echo "install: $*" >&2; exit 1; }
 
+# A compiled program, or a link to one.
+program() {
+  case $(/usr/bin/file -bL "$1") in *Mach-O*) ;; *) return 1 ;; esac
+}
+
 main() {
   [ "$(uname -s)" = Darwin ] || die "this is for Macs; on Linux use cargo (see the README)"
   # Not `uname -m`: a shell under Rosetta says x86_64 on Apple silicon too.
@@ -29,6 +34,9 @@ main() {
     link=$(readlink "$target")
     case $link in /*) target=$link ;; *) target=$(dirname "$target")/$link ;; esac
   done
+  # A script of your own that starts openvault is not ours to replace.
+  [ ! -e "$target" ] || program "$target" ||
+    die "$target is not openvault itself but a script or something else; nothing was changed"
   dir=$(dirname "$target")
   mkdir -p "$dir"
 
@@ -48,14 +56,14 @@ main() {
   [ -z "$found" ] || "$found" lock 2>/dev/null || true
   mv -f "$new" "$target"
   # `ov` is the same program: a copy of the old version must not stay behind, here or
-  # elsewhere on the PATH. Some other program of that name is left alone.
+  # elsewhere on the PATH. Scripts and other programs of that name are left alone.
   [ -e "$dir/ov" ] || [ -n "$(command -v ov)" ] || ln -sf openvault "$dir/ov"
   old_ifs=$IFS
   IFS=:
   for d in $dir $PATH; do
     for name in ov openvault; do
       other=$d/$name
-      [ -x "$other" ] && [ ! "$other" -ef "$target" ] || continue
+      [ -x "$other" ] && [ ! "$other" -ef "$target" ] && program "$other" || continue
       case $("$other" --version </dev/null 2>/dev/null) in "openvault "*) ;; *) continue ;; esac
       if [ "$d" = "$dir" ]; then link=openvault; else link=$target; fi
       if [ "$name" = ov ] && ln -sf "$link" "$other" 2>/dev/null; then

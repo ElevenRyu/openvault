@@ -387,7 +387,9 @@ a signing key of the chosen team can make a program the Keychain takes for openv
 [threat model](docs/THREAT_MODEL.md#a-stable-signature-openvault-sign).
 
 Plain `openvault update` goes back to the published version, without your signature; a
-published version is never signed again, and `openvault sign` refuses it.
+published version is never signed again, and `openvault sign` refuses it. (It asks Apple
+whether the version is a published one. Offline it cannot tell and would sign it; the next
+`openvault update` puts the published version back.)
 
 ### Publish a release
 

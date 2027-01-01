@@ -52,6 +52,7 @@ gh() { GH_TOKEN=$token command gh "$@"; }
 
 work=$(mktemp -d)
 draft=
+unchecked=
 # draft, public, none, or unknown
 state() {
   local all
@@ -62,15 +63,27 @@ state() {
     *) echo none ;;
   esac
 }
+# What the owner has to know and do about release $1, as GitHub has it now.
+advice() {
+  local as="GH_TOKEN=\$(gh auth token --user ${repo%%/*}) gh release"
+  case $(state "$1") in
+    draft) echo "$1 is a draft, which no Mac sees. Delete it before the next run: $as delete $1 -R $repo --yes" ;;
+    public) echo "$1 is PUBLIC and Macs install it. To withdraw it: $as edit $1 -R $repo --draft=true" ;;
+    none) echo "there is no release $1" ;;
+    *) echo "$1 may be public: GitHub does not answer. Look at https://github.com/$repo/releases" ;;
+  esac
+}
 cleanup() {
   # Look first: gh can fail after GitHub has done what it was asked.
   if [ -n "$draft" ]; then
     case $(state "$draft") in
-      draft) gh release delete "$draft" -R "$repo" --yes >&2 || echo "publish: delete the draft $draft by hand" >&2 ;;
+      draft) gh release delete "$draft" -R "$repo" --yes >&2 || echo "publish: $(advice "$draft")" >&2 ;;
       none) ;;
-      *) echo "publish: $draft may be public; look at https://github.com/$repo/releases" >&2 ;;
+      *) echo "publish: $(advice "$draft")" >&2 ;;
     esac
   fi
+  # Also after Ctrl-C.
+  [ -z "$unchecked" ] || echo "publish: the published file was not confirmed. $(advice "$unchecked")" >&2
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -110,7 +123,7 @@ fi
 g -c advice.detachedHead=false checkout --quiet "$commit"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml" | head -1)
 tag=v$version-$(g rev-list --count "$commit")
-[ -n "$rehearse" ] || ! gh release view "$tag" -R "$repo" >/dev/null 2>&1 || die "the release $tag exists"
+[ -n "$rehearse" ] || [ "$(state "$tag")" = none ] || die "$(advice "$tag")"
 for tools in "$HOME/.cargo/bin" /opt/homebrew/bin /opt/homebrew/opt/rustup/bin /usr/local/bin; do
   [ -x "$tools/cargo" ] && [ -x "$tools/rustc" ] && break
 done
@@ -137,16 +150,14 @@ codesign --force --sign "$identity" --identifier "$identifier" \
   --options runtime --timestamp "$work/$asset"
 ditto -c -k "$work/$asset" "$work/$asset.zip"
 say "notarizing: approve the App Store Connect key with Touch ID or on the iPhone"
-late=0
 openvault run --clean-env \
   --only "ASC_KEY_P8=appstore-connect/key-$(tr '[:upper:]' '[:lower:]' <<<"$notary_key")" -- \
-  /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip" || late=$?
-[ "$late" = 0 ] || [ "$late" = 3 ] || die "not notarized"
+  /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip" ||
+  die "not notarized"
 
-# Wait until Apple hands out the ticket, by asking its server the way `stapler` does.
-# Not with codesign: macOS remembers a "no" for a while, so asking too early makes the
-# real check below fail although the ticket is there. Needs no key, so when Apple takes
-# hours, as it can for a team's first programs, nobody has to approve anything again.
+# Apple accepted it. Wait until it hands out the ticket, by asking its server the way
+# `stapler` does. Not with codesign: macOS remembers a "no" for a while, so asking too
+# early makes the real check below fail although the ticket is there.
 cdhash=$(codesign -d -vvv "$work/$asset" 2>&1 | sed -n 's/^CDHash=//p')
 [ -n "$cdhash" ] || die "the signed program has no code hash"
 ticket() {
@@ -155,10 +166,10 @@ ticket() {
     https://api.apple-cloudkit.com/database/1/com.apple.gk.ticket-delivery/production/public/records/lookup |
     grep -q '"signedTicket"'
 }
-say "waiting for Apple's ticket, for up to a day"
+say "waiting for Apple's ticket, for up to an hour"
 for ((n = 0; ; n++)); do
   ! ticket || break
-  [ "$n" -lt 2880 ] || die "Apple still has no ticket for $cdhash"
+  [ "$n" -lt 120 ] || die "Apple still has no ticket for $cdhash"
   sleep 30
 done
 
@@ -208,6 +219,7 @@ cmp "$bin" "$work/draft/$asset" && cmp "$out/SHA256SUMS" "$work/draft/SHA256SUMS
   die "GitHub stored something else"
 gh release edit "$tag" -R "$repo" --draft=false --latest >&2 ||
   [ "$(state "$tag")" = public ] || die "could not publish $tag"
+unchecked=$tag
 draft=
 
 # Now the way every other Mac gets it.
@@ -216,10 +228,11 @@ for i in 1 2 3 4 5 6 7 8; do
   if curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$work/public" \
     "https://github.com/$repo/releases/latest/download/$asset" &&
     cmp -s "$bin" "$work/public" && check "$work/public" && "$bin" update --check >&2; then
+    unchecked=
     say "published: https://github.com/$repo/releases/tag/$tag"
     exit 0
   fi
   sleep 15
 done
 gh release edit "$tag" -R "$repo" --draft=true >&2 || true
-die "the published file does not pass; $tag is a draft again"
+die "the published file does not pass"
