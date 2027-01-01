@@ -199,9 +199,26 @@ source.** In detail:
 | Fail closed | an interrupted download or a failed check leaves the installed version; the swap is a rename, and `ov` is a link to `openvault` |
 
 The signing key is in the login Keychain of the publisher's Mac, where `codesign` may use it
-without asking: code running there as the publisher can sign, but not notarize, because the
-App Store Connect key is in openvault and needs Touch ID or the phone each time. Neither key is
-given to GitHub Actions. `scripts/publish.sh` publishes only commits on `main` with green CI,
+without asking: code running there as the publisher can sign at any time. Notarizing needs the
+App Store Connect key, which is in openvault. **Between releases such code cannot get it
+without an approval by Touch ID or the phone; around a release it can:**
+
+- *The grant.* Like for every secret, an approval holds for a while (15 minutes, or what was
+  chosen on the phone). Until then any process of the same user can ask openvault for the key
+  and gets it. Tag the key `confirm`, and each use needs its own approval.
+- *The script.* Such code can change `scripts/`, the checkout or the `openvault` on the `PATH`
+  beforehand and wait for the approval. Nothing here prevents that; look at what you approve.
+- *The moment of use.* `openvault run` gives the key only to a `/bin/sh` that writes it into an
+  unnamed pipe and ends. macOS does not show the environment of that system program in `ps -E`,
+  which it does for other programs of the same user. `notarize.py` signs all tokens it may need
+  (1 to 2 seconds) and drops the key. In that time it is in the memory of openvault, the shell,
+  Python and openssl, and a debugger allowed on this Mac could read it from Python.
+- *The tokens* stay in the memory of `notarize.py` until Apple answers, a day at most. Each is
+  good for 20 minutes of that day, for everything the key may do. They are in no file, argument
+  or environment.
+
+Whoever gets the key has it until it is revoked in App Store Connect. Neither key is given to
+GitHub Actions. `scripts/publish.sh` publishes only commits on `main` with green CI,
 and checks the public file again the way your Mac does. This is discipline of the publisher,
 not something your Mac can verify. If you want to verify it: build the commit that
 `openvault --version` names, or stay with `--from-source`.

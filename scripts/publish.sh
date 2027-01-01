@@ -150,10 +150,10 @@ codesign --force --sign "$identity" --identifier "$identifier" \
   --options runtime --timestamp "$work/$asset"
 ditto -c -k "$work/$asset" "$work/$asset.zip"
 say "notarizing: approve the App Store Connect key with Touch ID or on the iPhone"
-openvault run --clean-env \
-  --only "ASC_KEY_P8=appstore-connect/key-$(tr '[:upper:]' '[:lower:]' <<<"$notary_key")" -- \
-  /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip" ||
-  die "not notarized"
+# It runs openvault itself, so that nothing here is started with the key.
+/usr/bin/python3 -I "$here/notarize.py" \
+  "appstore-connect/key-$(tr '[:upper:]' '[:lower:]' <<<"$notary_key")" \
+  "$notary_key" "$notary_issuer" "$work/$asset.zip" || die "not notarized"
 
 # Apple accepted it. Wait until it hands out the ticket, by asking its server the way
 # `stapler` does. Not with codesign: macOS remembers a "no" for a while, so asking too
