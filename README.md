@@ -5,7 +5,9 @@ one static binary, no daemon, ~6 ms per read.
 
 ```sh
 brew install age-plugin-se          # macOS: Secure Enclave + Touch ID (optional; passphrase otherwise)
-cargo install --locked --git https://github.com/ElevenRyu/openvault openvault   # installs `openvault` and `ov`
+curl -fsSL https://raw.githubusercontent.com/ElevenRyu/openvault/main/install.sh | sh   # Mac with Apple silicon: `openvault` and `ov`
+# Linux, Intel Macs, or to build it yourself:
+#   cargo install --locked --git https://github.com/ElevenRyu/openvault openvault
 openvault init                      # write down the recovery key it prints
 openvault add github/token --env GITHUB_TOKEN --desc "GitHub PAT"     # hidden prompt
 openvault run --env GITHUB_TOKEN -- gh api user                       # injected + redacted
@@ -100,7 +102,7 @@ static on Linux).
 | `openvault phone enroll\|status\|sync\|push\|notify\|remove` | Approve from your iPhone with Face ID. |
 | `openvault sync …`, `openvault mac …` | [Use the vault on all your Macs](#use-it-on-all-your-macs-icloud-drive). |
 | `openvault mcp` | MCP stdio server for agents. |
-| `openvault update [--check]` | [Update](#updating) to the latest `main`. Humans only. |
+| `openvault update [--check] [--from-source]` | [Update](#updating) to the latest release. Humans only. |
 
 `ov` is a short alias for `openvault`.
 
@@ -311,31 +313,63 @@ plaintext — `--shred` overwrites and deletes the file afterwards.
 At the Mac, in a terminal:
 
 ```sh
-openvault update            # shows the installed and latest commit, asks, then Touch ID
+openvault update            # shows the installed and latest version, asks, then Touch ID
 openvault update --check    # only shows them
 ```
 
-Whatever is merged to `main` is the release; there are no tags to publish. `update`
-fetches `main` over HTTPS from this repository, builds that exact commit on your Mac
-with the committed `Cargo.lock`, checks that the new binary runs and reports the commit,
-and only then swaps it in. If anything fails, the installed version stays. It does
-nothing when you are already current. It uses `/usr/bin/git`, and `cargo` with `rustc`
-from `~/.cargo/bin`, Homebrew (its `rustup` too), `/usr/local/bin` or `/usr/bin` — not from your `PATH`. Your
-cargo configuration and environment are ignored and crates are downloaded afresh, so an
-update takes about a minute.
+`update` downloads the latest [release](https://github.com/ElevenRyu/openvault/releases)
+and installs it only if all of this holds, checked before the new program is run:
+
+- its code signature is intact;
+- it was signed with Developer ID by openvault's publisher (Apple team `5KN84G3HTQ`);
+- Apple confirms, online, that it notarized exactly this program;
+- it is newer than the installed version.
+
+Otherwise the installed version stays. You need no Xcode, Rust or Apple account, and macOS
+does not ask for the Keychain again: every release has the same signature.
 
 Only a person can do it: it refuses to run without a terminal (so agents and the MCP
 server can't), and asks for Touch ID or the passphrase of the vault in `~/.openvault`,
-whatever `OPENVAULT_HOME` says. Without a vault there it refuses; reinstall with
-`cargo install` instead. `ov` becomes a link to `openvault`, so both are always the same
-version.
+whatever `OPENVAULT_HOME` says. Without a vault there it refuses; run the install command
+instead. `ov` becomes a link to `openvault`, so both are always the same version.
 
-### Stop the Keychain password prompts
+After an update, restart agent sessions that were already running; their MCP servers are
+still the old version. What you trust when you update:
+[threat model](docs/THREAT_MODEL.md#updating-openvault-update).
 
-A build made on your Mac is signed ad hoc, so macOS takes every new one for a new program
-and asks for your login password again (**Always Allow**). Signing openvault with a
-certificate that Apple issued ends that. A free Apple account is enough: Xcode → *Settings* →
-*Accounts* → *Manage Certificates* → *Apple Development*. Then, once on each Mac:
+### Switch from a version you built yourself
+
+Once on each Mac, in a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ElevenRyu/openvault/main/install.sh | sh
+openvault ls                # if macOS asks: login password, Always Allow
+openvault phone push        # only with push notifications: the same
+```
+
+It replaces the `openvault` on your `PATH`, after the same checks of signature and
+notarization. Your vault, the Secure Enclave key, the paired iPhone and the other Macs stay
+as they are. macOS asks one last time for the Keychain items `openvault.meta` and, with push
+notifications, `openvault.apns`; it does not if your build was signed with a certificate
+of team `5KN84G3HTQ`.
+
+### Build it yourself instead
+
+```sh
+openvault update --from-source
+```
+
+This fetches `main` over HTTPS, builds that exact commit on your computer with the committed
+`Cargo.lock`, checks that the new binary runs and reports the commit, and only then swaps it
+in. On Linux plain `openvault update` does this, and on Intel Macs it is the only way. It uses
+`/usr/bin/git`, and `cargo` with `rustc` from `~/.cargo/bin`, Homebrew (its `rustup` too),
+`/usr/local/bin` or `/usr/bin` — not from your `PATH`. Your cargo configuration and
+environment are ignored and crates are downloaded afresh, so it takes about a minute.
+
+On a Mac such a build is signed ad hoc, so macOS takes every new one for a new program and
+asks for your login password again (**Always Allow**). Signing it with a certificate that
+Apple issued ends that. A free Apple account is enough: Xcode → *Settings* → *Accounts* →
+*Manage Certificates* → *Apple Development*. Then, once on each Mac:
 
 ```sh
 security find-identity -v -p codesigning          # lists your certificates
@@ -344,29 +378,32 @@ openvault ls                                      # Always Allow, one last time
 openvault phone push                              # only with push notifications: the same
 ```
 
-`openvault update` signs every new build with the same certificate and installs nothing if
-that fails. A certificate name need not say which team it belongs to, so openvault never
-picks one itself. Prefer a certificate of your **own personal team**: everyone who holds a
-signing key of the chosen team can make a program the Keychain takes for openvault.
-`sign` needs the vault (`openvault init` first). After `cargo install` by hand, run `openvault sign` again (no prompt
-follows). What this trades away:
+`openvault update --from-source` signs every new build with the same certificate and installs
+nothing if that fails. A certificate name need not say which team it belongs to, so openvault
+never picks one itself. Prefer a certificate of your **own personal team**: everyone who holds
+a signing key of the chosen team can make a program the Keychain takes for openvault.
+`sign` needs the vault (`openvault init` first). After `cargo install` by hand, run
+`openvault sign` again (no prompt follows). What this trades away:
 [threat model](docs/THREAT_MODEL.md#a-stable-signature-openvault-sign).
 
-After an update, restart agent sessions that were already running; their MCP servers are
-still the old version. Without `openvault sign`, macOS also asks after each update for the
-Keychain items `openvault.meta` and, with push notifications, `openvault.apns`.
+Plain `openvault update` goes back to the published version, without your signature; a
+published version is never signed again, and `openvault sign` refuses it.
 
-**Once, if your version has no `update` command** (`openvault update` says
-"unrecognized subcommand"), run this, then `openvault lock` and `openvault ls`, and
-choose **Always Allow**:
+### Publish a release
+
+For the publisher's Mac only, after the merge, once CI is green on `main`:
 
 ```sh
-cargo install --locked --force --git https://github.com/ElevenRyu/openvault openvault
+scripts/publish.sh             # the head of main
+scripts/publish.sh --rehearse  # everything but the release
 ```
 
-`cargo install --list` keeps showing the commit cargo installed; `openvault --version`
-shows the one you are running. What you trust when you update:
-[threat model](docs/THREAT_MODEL.md#updating-openvault-update).
+It refuses a commit that is not on `main` or whose CI is not green, builds it from a clean
+checkout with the committed `Cargo.lock`, signs and notarizes it, uploads a draft, compares
+what GitHub stored, publishes, and then downloads and checks the public file the way
+`update` does. It asks once for Touch ID or the iPhone, to use the App Store Connect key held
+in openvault. The Developer ID certificate runs out on 2028-01-31; releases signed before
+stay valid, and a new certificate of the same team needs no change here.
 
 ## Threat model (summary)
 
@@ -386,7 +423,8 @@ reporting: [SECURITY.md](SECURITY.md).
   what secrets are encrypted to; can withhold updates or delete the shared copy.
 * **Malicious import file:** size and zip-bomb caps, fuzzed panic-free parsers.
 * **Supply chain:** cargo-deny + cargo-audit, `unsafe` confined to one module,
-  reproducible and static release builds.
+  reproducible and static release builds; on a Mac, updates must carry the publisher's
+  Developer ID signature and Apple's notarization.
 
 ## Building
 

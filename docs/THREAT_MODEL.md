@@ -173,12 +173,47 @@ Exports come from elsewhere and are parsed by code that holds your keys:
 ### Updating (`openvault update`)
 
 An update replaces the program that opens your secrets, so it is the sharpest edge of
-the supply chain.
+the supply chain. On a Mac there are two ways, and they trust different people.
+
+**A published version (the default).** The publisher's Mac builds a commit of `main`, signs
+it with Developer ID and has Apple notarize it; your Mac downloads the result. **You no
+longer build what you can read: you trust the publisher that the program is the public
+source.** In detail:
+
+| Who | What they could do alone |
+|---|---|
+| Holder of the signing key (team `5KN84G3HTQ`) **and** of an App Store Connect key or password of that team, which notarization needs | make a program that passes every check. They still have to get it to you: as a release, so with the GitHub account, or through somebody else's hold on the download |
+| The GitHub account of the repository | merge code that the publisher then publishes; offer no release, or stop offering them. **Not** change a published program, offer one of their own, or go back to an older one |
+| GitHub's hosting, the network, a false TLS certificate | the same as the account, minus merging |
+| Apple | vouch for a false certificate or ticket; revoke the real ones, which stops updates and may stop the installed program from starting |
+| Whoever controls the publisher's Mac while it builds | everything: its compiler, the crates it downloads (checked against `Cargo.lock`) and the signing key are there |
+
+| Control | Detail |
+|---|---|
+| Nothing unverified runs | signature, publisher and notarization are checked by `/usr/bin/codesign` first; only then is the file asked for its version |
+| One publisher | Apple's Developer ID authority, a *Developer ID Application* certificate of team `5KN84G3HTQ`, and the identifier `io.github.elevenryu.openvault`, all compiled in. The team's development and App Store certificates do not count |
+| Notarized | a ticket cannot be stapled to a bare program, so Apple is asked online each time; no answer means no update. Apple keeps a list of everything notarized for the team, so a program signed with a stolen key leaves a trace there |
+| No silent downgrade | the program carries its build number (how many commits lead to it) inside the signature; a release that is not newer than the installed version is refused, whoever offers it. A build that does not know its number (made from a shallow clone or without git) is told so instead |
+| One source | a fixed HTTPS URL, also after redirects; no flag, environment variable or `~/.curlrc` changes it |
+| Fail closed | an interrupted download or a failed check leaves the installed version; the swap is a rename, and `ov` is a link to `openvault` |
+
+The signing key is in the login Keychain of the publisher's Mac, where `codesign` may use it
+without asking: code running there as the publisher can sign, but not notarize, because the
+App Store Connect key is in openvault and needs Touch ID or the phone each time. Neither key is
+given to GitHub Actions. `scripts/publish.sh` publishes only commits on `main` with green CI,
+and checks the public file again the way your Mac does. This is discipline of the publisher,
+not something your Mac can verify. If you want to verify it: build the commit that
+`openvault --version` names, or stay with `--from-source`.
+
+`install.sh`, for the first installation, makes the same checks except for the age of the
+version. But it comes from `main` itself: that first time, you trust GitHub and its account.
+
+**Built here (`--from-source`; the only way on Linux and Intel Macs).**
 
 **What you trust:** GitHub's TLS certificate and hosting, whoever can push to `main` of
-`ElevenRyu/openvault` (merging is releasing: there is no separate signature or review
-gate on your Mac), crates.io with the versions and checksums pinned in `Cargo.lock`, and
-the system's `git` and your installed `cargo` and `rustc`.
+`ElevenRyu/openvault` (there is no separate signature or review gate on your Mac), crates.io
+with the versions and checksums pinned in `Cargo.lock`, and the system's `git` and your
+installed `cargo` and `rustc`.
 
 | Control | Detail |
 |---|---|
@@ -189,18 +224,23 @@ the system's `git` and your installed `cargo` and `rustc`.
 | Fixed programs | `/usr/bin/git`; `cargo` and `rustc` from `~/.cargo/bin`, Homebrew, `/usr/local/bin` or `/usr/bin`; the caller's `PATH` is not searched |
 | Private build | a 0700 directory under `~/.cache/openvault` with an empty `CARGO_HOME` and `HOME`; nothing else of the environment is passed on; cargo runs from `/` and the checkout is its own workspace, so no user's `.cargo/config.toml`, profile or wrapper applies |
 | System tools first | the linker and everything else come from `/usr/bin` and `/bin`; the `xcrun` lookup cache is not used |
+
+**Both ways:**
+
+| Control | Detail |
+|---|---|
 | A person decides | needs a terminal, a typed `y` and Touch ID / passphrase **of the vault in the account's `~/.openvault`** (not `OPENVAULT_HOME` or `HOME`; without that vault it refuses); `openvault sign` is gated the same way; both, and failed unlocks, are logged; there is no MCP tool |
 | One at a time | `update` and `sign` take a lock; session agents are stopped before and after the swap |
 
 **The gate needs a vault in `~/.openvault` to mean something.** An account that has none
 (you keep it elsewhere with `OPENVAULT_HOME`, or never ran `openvault init`) is one where
 an agent can create it, with a passphrase it chose, and then pass. `update` still installs
-only the official `main`; `sign` signs with a certificate of your Keychain that the agent
+only the latest release or the official `main`; `sign` signs with a certificate of your Keychain that the agent
 picks.
 
-**Not covered.** A stolen GitHub account or a malicious merge ships to you on your next
-update. Protect `main` (2FA, required reviews and checks), and read the listed commits
-before you answer. **Code already running as you is not stopped by any of this**; the gate
+**Not covered.** A malicious merge ships to you with the next release, or the next time you
+build from source; a stolen GitHub account is enough for the latter. Protect `main` (2FA,
+required reviews and checks), and read the listed changes before you answer. **Code already running as you is not stopped by any of this**; the gate
 only keeps an agent from getting there through openvault's own commands. Such code can:
 
 - overwrite the installed binary, or `openvault` somewhere else on your `PATH`, directly;
@@ -214,15 +254,19 @@ only keeps an agent from getting there through openvault's own commands. Such co
   passphrase it knows, pass the gate of `update` or `sign`, and put yours back. Your
   having a vault does not prevent this; only a check that depends on no file would
   (macOS LocalAuthentication, not implemented). It gains what the previous paragraph
-  says: the official `main`, or a certificate of the agent's choice;
+  says: the latest release or the official `main`, or a certificate of the agent's choice;
 - inject a library (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`) into a build that is not
-  signed with `openvault sign`, and so has no hardened runtime.
+  signed, and so has no hardened runtime. Published versions, and builds signed with
+  `openvault sign`, have it.
 
 ### A stable signature (`openvault sign`)
 
-macOS lets a program use openvault's Keychain items (the metadata key, the push
-notification key) without asking if it matches what the item remembers. For an ad hoc
-build that is the hash of its code, hence a password prompt after every build. After
+This is for versions you build yourself. macOS lets a program use openvault's Keychain items
+(the metadata key, the push notification key) without asking if it matches what the item
+remembers. For a published version that is its identifier and the publisher's Developer ID:
+the publisher can make a program that reads those items (names and descriptions of secrets,
+the push key) without a prompt, and of your secrets' values only what you then approve. For
+an ad hoc build that is the hash of its code, hence a password prompt after every build. After
 `openvault sign` it is the identifier `io.github.elevenryu.openvault` and your Apple team.
 
 **The price:** the trust is as wide as the **whole team**. Whoever can use any signing key
@@ -317,7 +361,7 @@ a push is displayed as a request or can approve one.
 
 * *Key storage.* The `.p8` key is in the login Keychain, like the metadata key: openvault
   reads it without a prompt, other programs need your permission. macOS recognises the exact
-  binary, so it asks again after each update (unless [signed](#a-stable-signature-openvault-sign)), and `ov` counts as another program. The agent
+  binary, so it asks again after each update (unless it is a published version or [signed](#a-stable-signature-openvault-sign)), and `ov` counts as another program. The agent
   therefore runs as `openvault` if that is installed next to `ov`, and `ov phone push` is
   refused. Importing replaces the item, so permissions given to
   an older one do not carry over. It is not a vault secret,

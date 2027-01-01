@@ -1,5 +1,6 @@
-//! `openvault update`: rebuild from the official repository's `main` and swap the
-//! installed binary.
+//! Replacing the installed binary, and `openvault update --from-source`: rebuild from
+//! the official repository's `main`. (On a Mac, `update` takes the published program
+//! instead: `release.rs`.)
 //!
 //! The source is fetched over HTTPS from one fixed URL, checked out at one exact
 //! commit and built on this machine with the committed `Cargo.lock`. Nothing is
@@ -176,7 +177,7 @@ fn output(mut c: Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn is_commit(s: &str) -> bool {
+pub(crate) fn is_commit(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
