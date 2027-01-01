@@ -116,6 +116,8 @@ struct RequestsView: View {
     @State private var waiting: [Waiting] = []
     /// The request on screen. It stays there while it waits, whatever else arrives.
     @State private var current: String?
+    /// The last request that the owner denied after it had ended.
+    @State private var lateDenial: String?
     /// A refresh that was already under way must not bring these back.
     @State private var answered: Set<String> = []
     @State private var notice: Notice?
@@ -172,6 +174,8 @@ struct RequestsView: View {
             MacsView(macs: macs, add: add, rename: rename, remove: remove)
         }
         .onChange(of: push.opened) { silent = 0 }
+        // Ask every Mac again, so that the list is as new as it looks.
+        .onChange(of: browsing) { if browsing { asked = [] } }
         .onChange(of: macs.map(\.id)) {
             let known = Set(macs.map(\.id))
             waiting.removeAll { !known.contains($0.mac) }
@@ -190,8 +194,12 @@ struct RequestsView: View {
                 if silent >= 3 { push.opened = nil }
             }
             if phase == .active {
-                await push.collect()
-                if push.address == nil { await push.registerIfAllowed() }
+                history.load()
+                // On its own: iOS may take its time here, and a request must not wait for that.
+                Task {
+                    await push.collect()
+                    if push.address == nil { await push.registerIfAllowed() }
+                }
             }
             guard phase == .active else { return }
             await withTaskGroup(of: Void.self) { group in
@@ -278,7 +286,7 @@ struct RequestsView: View {
     private func over(_ request: String, _ mac: String) -> some View {
         HandledView(
             event: history.book.find(request, on: mac), outcome: outcome(request, mac),
-            mac: name(mac)
+            mac: name(mac), lateDenial: lateDenial == request
         ) {
             if push.opened?.request == request { push.opened = nil }
             notice = nil
@@ -361,16 +369,7 @@ struct RequestsView: View {
             return
         }
         missed[mac.id] = 0
-        if let r, ask["since"] != nil {
-            let now = HistoryStore.now
-            if let events = HistoryEvent.parse(r, now: now) {
-                history.change { $0.merge(events, from: mac.id, now: now) }
-                old.remove(mac.id)
-            } else {
-                old.insert(mac.id)
-            }
-            asked.insert(mac.id)
-        }
+        if let r, ask["since"] != nil { learn(r, from: mac.id) }
         let texts = r?["requests"] as? [String] ?? []
         let valid = texts.compactMap { t in
             (try? ApprovalRequest.parse(t, for: mac.pairing)).map {
@@ -432,10 +431,22 @@ struct RequestsView: View {
         return history.book.find(request, on: mac.id) == nil
     }
 
+    /// A Mac's answer to a question with `since`.
+    private func learn(_ r: [String: Any], from mac: String) {
+        let now = HistoryStore.now
+        if let events = HistoryEvent.parse(r, now: now) {
+            history.change { $0.merge(events, from: mac, now: now) }
+            old.remove(mac)
+        } else {
+            old.insert(mac)
+        }
+        asked.insert(mac)
+    }
+
     private func answer(_ w: Waiting, _ ttl: UInt32?) async {
         guard let mac = macs.first(where: { $0.id == w.mac }) else { return }
+        let msg: [String: Any]
         do {
-            let msg: [String: Any]
             if let ttl {
                 let names = w.request.items.map(\.name).joined(separator: ", ")
                 msg = try await mac.approve(
@@ -445,10 +456,24 @@ struct RequestsView: View {
             } else {
                 msg = ["op": "deny", "id": w.request.id]
             }
-            let r = try await Transport.call(msg, mac.pairing)
-            answered.insert(w.id)
+        } catch {
+            // Ended meanwhile: how is on screen already, and matters more.
+            guard waiting.contains(where: { $0.id == w.id }) else { return }
+            notice = .failed(
+                String(localized: "Not approved on \(name(mac.id)).") + " " + Self.reason(error),
+                request: w.id)
+            return
+        }
+        func gone(surely: Bool = true) {
+            if surely { answered.insert(w.id) }
             show(waiting.filter { $0.id != w.id })
-            if r["ok"] as? Bool == true {
+        }
+        do {
+            switch try await Transport.answer(
+                msg, mac.pairing, since: history.book.since(mac.id, now: HistoryStore.now))
+            {
+            case .accepted:
+                gone()
                 let now = HistoryStore.now
                 let event = HistoryEvent(
                     id: w.request.id, result: ttl == nil ? "denied" : "approved", how: "iphone",
@@ -461,19 +486,26 @@ struct RequestsView: View {
                 history.change { $0.answered(event, to: mac.id, now: now) }
                 asked.remove(mac.id)
                 notice = .over(request: w.request.id, mac: mac.id)
-            } else {
+            case .late(let news):
+                // Without news it comes back if it is still waiting after all.
+                gone(surely: news != nil)
+                if ttl == nil { lateDenial = w.request.id }
+                // If the Mac has not written down yet how it ended, refresh asks again.
+                if let news { learn(news, from: mac.id) }
+                notice = .over(request: w.request.id, mac: mac.id)
+            case .refused(let error):
                 // The Mac's own words are English: on a line of their own.
-                let why = (r["error"] as? String).map { "\n" + Shown.visible($0) } ?? ""
+                let why = error.map { "\n" + Shown.visible($0) } ?? ""
                 notice = .failed(
                     String(localized: "\(name(mac.id)) did not accept the answer.") + why,
-                    request: nil)
+                    request: w.id)
             }
         } catch {
-            let what =
-                ttl == nil
-                ? String(localized: "Not denied on \(name(mac.id)).")
-                : String(localized: "Not approved on \(name(mac.id)).")
-            notice = .failed(what + " " + Self.reason(error), request: w.id)
+            guard waiting.contains(where: { $0.id == w.id }) else { return }
+            // It may have arrived all the same. The next poll tells.
+            notice = .failed(
+                String(localized: "\(name(mac.id)) did not confirm the answer.") + " "
+                    + Self.reason(error), request: w.id)
         }
     }
 

@@ -129,13 +129,33 @@ struct HistoryBook: Codable, Equatable {
     static let shared = HistoryStore()
     private(set) var book: HistoryBook
     private let file: URL?
+    /// What was changed while the file could not be read. Nil once it was: until then
+    /// nothing is written, which would replace everything in it.
+    private var unsaved: [(inout HistoryBook) -> Void]? = []
 
     /// Readable only while the phone is unlocked, and not part of a backup.
     init(file: URL? = HistoryStore.place) {
         self.file = file
-        book =
-            file.flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONDecoder().decode(HistoryBook.self, from: $0) } ?? HistoryBook()
+        book = HistoryBook()
+        load()
+    }
+
+    /// Again when the app comes to the front: a locked phone does not open the file.
+    func load() {
+        guard let edits = unsaved else { return }
+        var new = HistoryBook()
+        if let file {
+            do {
+                let d = try Data(contentsOf: file)
+                // A file that can be read but makes no sense is not worth keeping.
+                new = (try? JSONDecoder().decode(HistoryBook.self, from: d)) ?? new
+            } catch CocoaError.fileReadNoSuchFile {
+            } catch { return }
+        }
+        edits.forEach { $0(&new) }
+        unsaved = nil
+        book = new
+        if !edits.isEmpty { save() }
     }
 
     nonisolated static var place: URL? {
@@ -147,14 +167,22 @@ struct HistoryBook: Codable, Equatable {
 
     static var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
 
-    func change(_ edit: (inout HistoryBook) -> Void) {
+    func change(_ edit: @escaping (inout HistoryBook) -> Void) {
+        load()
+        unsaved?.append(edit)
         var new = book
         edit(&new)
         guard new != book else { return }
         book = new
-        guard var file, let d = try? JSONEncoder().encode(new) else { return }
+        if unsaved == nil { save() }
+    }
+
+    private func save() {
+        guard var file, let d = try? JSONEncoder().encode(book) else { return }
         #if os(iOS)
         try? d.write(to: file, options: [.atomic, .completeFileProtection])
+        #else
+        try? d.write(to: file, options: .atomic)
         #endif
         var v = URLResourceValues()
         v.isExcludedFromBackup = true

@@ -411,8 +411,13 @@ duration are verified or enforced; they carry a seal. The app, the command, the 
 your description of a secret are what the Mac reports: the command from the requesting openvault
 process, the app from the paths of its parent processes. A same-user process can fake all
 of them. A `--reason` is the requester's own text and is shown in quotes as not checked.
-Invisible and direction-changing characters become visible marks. A command that does not fit
-says how much is missing, and must be opened in full before the approve button appears. The
+Invisible and direction-changing characters become visible marks, right-to-left letters are
+shown in the order typed, and text that the Mac shortens ends in a mark. Folders are shown
+with their whole path; the Mac refuses one of more than 4 KB. Letters of different scripts
+that look the same are not told apart. A command that does not fit says how much is missing,
+and its details must be opened before the approve button appears; nothing checks that they
+were read to the end. One request is at most 32 KB, so all that can wait fit into one answer
+and a large one cannot hide another (`large_requests_do_not_hide_others`). The
 whole request text is hashed into the signature, new fields included. Approving for a
 time opens the secret to every program in that project, and the screen says so.
 
@@ -422,7 +427,8 @@ can be typed there. The phone gets these lines over the paired channel and keeps
 90 days in a file that iOS encrypts while it is locked. Like the log itself, they are
 the Mac's word: a same-user process can add false ones or truncate them. They approve nothing.
 Tests: `the_history_tells_how_every_request_ended_but_not_the_arguments`,
-`a_request_says_who_wants_what_and_marks_what_is_missing`.
+`a_request_says_who_wants_what_and_marks_what_is_missing`,
+`paths_are_whole_and_shortened_words_say_so`.
 
 **Why an app and not a web page with a passkey.** A page would have to be served
 by the Mac, and an agent running as the same user could serve a changed one:

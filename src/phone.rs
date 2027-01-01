@@ -56,6 +56,13 @@ pub const MAX_ITEMS: usize = 32;
 pub const MAX_COMMAND: usize = 8 * 1024;
 
 const MAX_LINE: u64 = 256 * 1024;
+/// Most bytes of one request, as it is quoted inside an answer. Sixteen of them
+/// (`MAX_PENDING`), twice as long in hex, fit into the 1 MiB that version 1.0 of the
+/// app reads. Otherwise a few large requests would hide all the others.
+pub const MAX_REQUEST: usize = 32_000;
+/// Longest path in a request. A longer one is refused, never cut: its end tells
+/// which folder it is.
+pub const MAX_PATH: usize = 4096;
 const MAX_CONNECTIONS: usize = 8;
 const WRAP_INFO: &str = "openvault-wrap-v1:";
 const APPROVE_INFO: &[u8] = b"openvault-approve-v1";
@@ -328,7 +335,11 @@ pub struct CommandLine {
 
 impl CommandLine {
     pub fn new(argv: &[String], dir: &Path, cut: u64) -> Self {
-        let (mut left, mut cut, mut out) = (MAX_COMMAND, cut, vec![]);
+        Self::within(MAX_COMMAND, argv, dir, cut)
+    }
+
+    fn within(max: usize, argv: &[String], dir: &Path, cut: u64) -> Self {
+        let (mut left, mut cut, mut out) = (max, cut, vec![]);
         for a in argv {
             let mut end = a.len().min(left);
             while !a.is_char_boundary(end) {
@@ -381,6 +392,27 @@ pub struct Request {
     pub reason: Option<String>,
     pub created: u64,
     pub expires: u64,
+}
+
+impl Request {
+    /// The exact text for the phone. A command that is too large in this form (control
+    /// characters take seven times their size) is cut further, which the phone says.
+    pub fn text(&mut self) -> Result<String> {
+        let mut max = MAX_COMMAND;
+        loop {
+            let text = serde_json::to_string(self)?;
+            if serde_json::to_string(&text)?.len() <= MAX_REQUEST {
+                return Ok(text);
+            }
+            max /= 2;
+            match &mut self.command {
+                Some(c) if max >= 256 => {
+                    *c = CommandLine::within(max, &c.argv, Path::new(&c.dir), c.cut)
+                }
+                _ => bail!("this request is too large for the phone; approve it at the Mac"),
+            }
+        }
+    }
 }
 
 pub struct RequestKey(ReplySecret);
@@ -676,6 +708,24 @@ fn draw_qr(width: usize, dark: impl Fn(usize, usize) -> bool) -> String {
 fn valid_point(hex: &str) -> bool {
     unhex(hex)
         .is_some_and(|b| b.len() == 65 && p256::ecdsa::VerifyingKey::from_sec1_bytes(&b).is_ok())
+}
+
+/// For text that somebody decides by: single line, and whatever is missing or not
+/// printable leaves a mark, like those of the app (ios/OpenVault/Shown.swift).
+pub fn marked(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars().take(max) {
+        match c {
+            '\n' => out += "⟨⏎⟩",
+            '\t' => out += "⟨⇥⟩",
+            c if c.is_control() => out += &format!("⟨U+{:04X}⟩", c as u32),
+            c => out.push(c),
+        }
+    }
+    match s.chars().skip(max).count() {
+        0 => out,
+        n => out + &format!("⟨+{n}⟩"),
+    }
 }
 
 /// Printable, short, single line: for text that came from the other device.

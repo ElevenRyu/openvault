@@ -12,6 +12,7 @@
 "Update openvault on this Mac to see it." = "이 Mac의 openvault를 업데이트하면 보입니다.";
 "%lld characters not shown here" = "%lld자 생략됨";
 "Contains invisible characters" = "보이지 않는 문자가 있음";
+"Right-to-left letters, in the order typed" = "오른쪽에서 왼쪽으로 쓰는 문자를 입력 순서대로 표시함";
 "For how long" = "허용 시간";
 "Only this once" = "이번 한 번만";
 "1 hour" = "1시간 동안";
@@ -19,7 +20,8 @@
 "%lld minutes" = "%lld분 동안";
 "%lld seconds" = "%lld초 동안";
 "For this command alone" = "이 명령에만";
-"For every program in the project %@" = "%@ 프로젝트의 모든 프로그램";
+"For every program in the project" = "이 프로젝트의 모든 프로그램";
+"For every program in this project folder" = "위 프로젝트 폴더의 모든 프로그램";
 "For every program outside of projects" = "프로젝트 밖의 모든 프로그램";
 "“%@”" = "“%@”";
 "What the requester says. Not checked." = "요청한 쪽의 설명 · 확인되지 않음";
@@ -27,7 +29,7 @@
 "Verified by this iPhone" = "이 iPhone이 확인함";
 "Details" = "자세히";
 "Approve with Face ID" = "Face ID로 승인";
-"Read the whole command first" = "전체 명령 먼저 보기";
+"Read the whole request first" = "전체 내용 먼저 보기";
 "Deny" = "거부";
 "Next" = "다음";
 "Request %lld of %lld" = "요청 %1$lld / %2$lld";
@@ -60,6 +62,7 @@
 "%@. Nothing to do." = "%@ · 할 일 없음";
 "%@. This is another request." = "%@ · 아래는 다른 요청입니다.";
 "Nothing more to do." = "더 할 일이 없습니다.";
+"Your denial came too late. To end the approval, run “openvault lock” on the Mac." = "거부하기 전에 이미 승인되었습니다. 승인을 끝내려면 Mac에서 ‘openvault lock’을 실행하세요.";
 "No key was handed out." = "키는 전달되지 않았습니다.";
 "%@ did not say how it ended." = "%@에서 결과를 받지 못했습니다.";
 
@@ -102,7 +105,7 @@
 "%@ sent a request that is not valid. It cannot be approved." = "%@에서 잘못된 요청이 왔습니다. 승인할 수 없습니다.";
 "Not approved" = "승인되지 않음";
 "Not approved on %@." = "%@ · 승인되지 않음.";
-"Not denied on %@." = "%@ · 거부되지 않음.";
+"%@ did not confirm the answer." = "%@에서 응답을 확인하지 못했습니다.";
 "%@ did not accept the answer." = "%@에서 응답을 받아들이지 않았습니다.";
 "The Mac cannot be reached. Is Tailscale on?" = "Mac에 연결할 수 없습니다. Tailscale이 켜져 있나요?";
 

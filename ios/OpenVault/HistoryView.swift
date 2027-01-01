@@ -59,7 +59,7 @@ struct EventFacts: View {
                 Fact(icon: "terminal", label: "For which command") {
                     Text(Shown.visible(program)).monospaced()
                 } extra: {
-                    if let dir = event.dir { Text("in the folder \(Shown.folder(dir))") }
+                    if let dir = event.dir { PathText(path: dir) }
                 }
                 Divider().padding(.leading, 42)
             }
@@ -83,6 +83,8 @@ struct HandledView: View {
     /// From the push, if the Mac itself has not said more yet.
     let outcome: PushOutcome?
     let mac: String
+    /// The owner said no, but it had ended before.
+    var lateDenial = false
     let done: () -> Void
 
     var body: some View {
@@ -122,6 +124,9 @@ struct HandledView: View {
 
     private var explanation: String {
         switch event?.result ?? outcome?.result {
+        case "approved" where lateDenial:
+            return String(
+                localized: "Your denial came too late. To end the approval, run “openvault lock” on the Mac.")
         case "approved": return String(localized: "Nothing more to do.")
         case "denied", "expired", "cancelled":
             return String(localized: "No key was handed out.")

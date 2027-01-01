@@ -15,6 +15,30 @@ enum Transport {
         return try Wire.open(answer, p)
     }
 
+    /// What the Mac made of an answer.
+    enum Answered {
+        case accepted
+        /// It came too late: the request had ended already. `news` is the Mac's answer to
+        /// the question how, nil if it did not reply any more.
+        case late(news: [String: Any]?)
+        /// The request still waits.
+        case refused(String?)
+    }
+
+    /// Send an approval or a denial. If the Mac refuses it, that alone says nothing about
+    /// the request, which somebody may have approved at the Mac meanwhile. So ask.
+    static func answer(_ msg: [String: Any], _ p: Pairing, since: UInt64) async throws -> Answered {
+        let r = try await call(msg, p)
+        if r["ok"] as? Bool == true { return .accepted }
+        guard let news = try? await call(["op": "pending", "since": since], p) else {
+            return .late(news: nil)
+        }
+        let waits = (news["requests"] as? [String] ?? []).contains {
+            (try? ApprovalRequest.parse($0, for: p))?.id == msg["id"] as? String
+        }
+        return waits ? .refused(r["error"] as? String) : .late(news: news)
+    }
+
     private static func exchange(_ conn: NWConnection, _ out: Data) async throws -> String {
         let queue = DispatchQueue(label: "openvault.transport")
         return try await withCheckedThrowingContinuation { cont in
@@ -33,7 +57,7 @@ enum Transport {
                         finish(.success(String(decoding: buf[..<n], as: UTF8.self)))
                     } else if let err {
                         finish(.failure(err))
-                    } else if end || buf.count > 1 << 20 {
+                    } else if end || buf.count > 4 << 20 {
                         finish(.failure(ProtocolError(String(localized: "The Mac did not answer."))))
                     } else {
                         read()

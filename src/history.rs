@@ -92,7 +92,7 @@ pub fn since(home: &Path, since: u64) -> Vec<Event> {
         .filter_map(|mut l| serde_json::from_value::<Event>(l["event"].take()).ok())
         .filter(|e| e.at >= since)
         .take(MAX_EVENTS)
-        // The phone reads at most 1 MiB, requests included.
+        // The app reads at most 4 MiB, requests included, and all of it is sent as hex.
         .scan(0, |size, e| {
             *size += serde_json::to_vec(&e).map_or(0, |b| b.len());
             (*size < 256 * 1024).then_some(e)
@@ -105,7 +105,7 @@ pub fn since(home: &Path, since: u64) -> Vec<Event> {
 /// The file name of the program a command starts.
 pub fn program(argv: &[String]) -> Option<String> {
     let p = Path::new(argv.first()?).file_name()?.to_string_lossy();
-    Some(crate::phone::clean_label(&p, 40))
+    Some(crate::phone::marked(&p, 40))
 }
 
 #[cfg(test)]

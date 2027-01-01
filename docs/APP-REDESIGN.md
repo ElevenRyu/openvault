@@ -25,8 +25,11 @@ command off. A never does that.
 
 - A seal marks what the iPhone verified (key names). The rest "is what the Mac reports".
 - The requester's own words (`--reason`) are quoted in a dashed frame: "not checked".
-- A command too long for the screen says in orange how much is missing, and the approve button appears only
-  after the whole command was opened. Invisible characters become visible marks.
+- The folder is shown in full, its own name in bold, because `v2/evil/website` is not `website`. The Mac refuses a
+  path it cannot send whole.
+- A command (or path) too long for the screen says in orange how much is missing, and the approve button appears
+  only after the details were opened. Invisible characters and shortened words leave marks: `⟨U+202E⟩`, `⟨+37⟩`.
+  Hebrew and Arabic letters stay in the order typed, so they cannot turn around what is next to them.
 
 ## Requests that are over, and history
 
@@ -38,6 +41,8 @@ command off. A never does that.
   expires or is cancelled, a second, silent push replaces the first (same `apns-collapse-id`). Apple documents this
   replacement. It documents background pushes, which could delete a notification, as not guaranteed
   and dropped after a force quit, so they are not used.
+- **An answer that comes too late** shows how the request really ended, never just "not approved". After a late
+  denial the app says how to end the approval.
 - **Cancelling Touch ID is not a denial:** the phone can still answer. Only the phone can deny.
 - **Two Macs:** each keeps and sends only its own history; the phone merges them and says how current each is.
   A Mac answers while a request waits and for ten minutes after, so later events arrive next time.

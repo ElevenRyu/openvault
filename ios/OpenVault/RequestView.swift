@@ -76,11 +76,16 @@ struct RequestView: View {
     }
 
     private var brief: Shown.Brief? {
-        request.command.map { Shown.brief(Shown.command($0.argv)) }
+        request.command.map { Shown.brief($0.argv) }
     }
 
-    /// Part of the command is not on this screen.
-    private var partial: Bool { (brief?.hidden ?? 0) > 0 || (request.command?.cut ?? 0) > 0 }
+    /// Part of the command or of a path is not on this screen.
+    private var partial: Bool {
+        (brief?.hidden ?? 0) > 0 || (request.command?.cut ?? 0) > 0
+            || [request.project, request.command?.dir].contains {
+                $0.map { Shown.path($0).hidden > 0 } ?? false
+            }
+    }
 
     var body: some View {
         Page {
@@ -136,7 +141,7 @@ struct RequestView: View {
         } actions: {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 if partial && !seen {
-                    Button("Read the whole command first", systemImage: "text.alignleft") { open() }
+                    Button("Read the whole request first", systemImage: "text.alignleft") { open() }
                         .buttonStyle(PrimaryButton())
                         .accessibilityIdentifier("read")
                 } else {
@@ -216,7 +221,11 @@ struct RequestView: View {
                     Label("Contains invisible characters", systemImage: "eye.trianglebadge.exclamationmark")
                         .foregroundStyle(.orange)
                 }
-                Text("in the folder \(Shown.folder(c.dir))")
+                if c.argv.contains(where: Shown.hasRightToLeft) {
+                    Label("Right-to-left letters, in the order typed", systemImage: "arrow.right")
+                        .foregroundStyle(.orange)
+                }
+                PathText(path: c.dir)
             } else {
                 Text("Update openvault on this Mac to see it.")
             }
@@ -243,8 +252,18 @@ struct RequestView: View {
                 .accessibilityIdentifier("duration")
             }
         } extra: {
-            Text(reach(ttl, project: request.project))
+            Text(reach)
+            // Otherwise it is the folder of the command, right above.
+            if ttl > 0, let p = request.project, p != request.command?.dir { PathText(path: p) }
         }
+    }
+
+    /// What an approval opens: not only the command on screen, unless it is for once.
+    private var reach: LocalizedStringKey {
+        if ttl == 0 { return "For this command alone" }
+        guard let p = request.project else { return "For every program outside of projects" }
+        return p == request.command?.dir
+            ? "For every program in this project folder" : "For every program in the project"
     }
 
     private func timeLeft(at now: Date) -> some View {
@@ -268,13 +287,21 @@ struct RequestView: View {
     }
 }
 
-/// What an approval opens: not only the command on screen, unless it is for once.
-func reach(_ ttl: UInt32, project: String?) -> String {
-    if ttl == 0 { return String(localized: "For this command alone") }
-    if let p = project {
-        return String(localized: "For every program in the project \(Shown.folder(p))")
+/// A folder in full, its own name first to the eye.
+struct PathText: View {
+    let path: String
+
+    var body: some View {
+        let p = Shown.path(path)
+        Group {
+            if p.hidden > 0 {
+                Text(p.parents).foregroundColor(.orange)
+            } else {
+                Text(p.parents) + Text(p.name).fontWeight(.semibold).foregroundColor(.primary)
+            }
+        }
+        .accessibilityLabel(Text("in the folder \(Shown.wholePath(path))"))
     }
-    return String(localized: "For every program outside of projects")
 }
 
 /// The requester's own words: quoted, in a dashed frame, and called unchecked.
@@ -332,9 +359,11 @@ struct DetailsView: View {
                     Text("The Mac cannot get another key with this approval. No value leaves the Mac.")
                 }
                 Section {
-                    if let c = request.command { row("Folder", c.dir) }
-                    row("Project", request.project ?? String(localized: "None"))
-                    row("Programs, newest first", request.process)
+                    if let c = request.command { row("Folder", Shown.wholePath(c.dir)) }
+                    row(
+                        "Project",
+                        request.project.map(Shown.wholePath) ?? String(localized: "None"))
+                    row("Programs, newest first", Shown.visible(request.process))
                 } header: {
                     Text("Reported by \(mac)")
                 } footer: {
@@ -356,7 +385,7 @@ struct DetailsView: View {
     private func row(_ name: LocalizedStringKey, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name).font(.footnote).foregroundStyle(.secondary)
-            Text(Shown.visible(value)).textSelection(.enabled)
+            Text(value).textSelection(.enabled)
         }
         .accessibilityElement(children: .combine)
     }

@@ -997,7 +997,10 @@ fn describe(pid: Option<u32>) -> String {
         chain.push(platform::process_name(p).unwrap_or_else(|| "?".into()));
         cur = platform::parent_of(p);
     }
-    phone::clean_label(&chain.join(" < "), 160)
+    if cur.is_some_and(|p| p > 1) {
+        chain.push("…".into());
+    }
+    phone::marked(&chain.join(" < "), 160)
 }
 
 /// Agents whose program name says little, by a part of their path.
@@ -1024,7 +1027,7 @@ fn requester(pid: Option<u32>) -> (Option<String>, Option<String>) {
         cur = platform::parent_of(p);
     }
     let (who, host) = name_requester(&paths);
-    let clean = |s: String| phone::clean_label(&s, 60);
+    let clean = |s: String| phone::marked(&s, 60);
     (who.map(clean), host.map(clean))
 }
 
@@ -1390,7 +1393,7 @@ fn new_request(
             name: m.name.clone(),
             confirm: w.confirm,
             once: *confirm,
-            note: m.description.as_ref().map(|d| phone::clean_label(d, 80)),
+            note: m.description.as_ref().map(|d| phone::marked(d, 80)),
             enc: w.enc,
             ct: w.ct,
         });
@@ -1415,6 +1418,13 @@ fn new_request(
     let (key, eph) = phone::request_key();
     let now = util::unix_now();
     let cwd = Path::new(req["cwd"].as_str().unwrap_or_default());
+    for p in [Some(cwd), project.as_deref()].into_iter().flatten() {
+        if p.as_os_str().len() > phone::MAX_PATH {
+            bail!(
+                "the path of this folder is too long to show on the phone; approve it at the Mac"
+            );
+        }
+    }
     // Checked and cut here again: the message comes from any program of this user.
     let command = serde_json::from_value::<phone::CommandLine>(req["command"].clone())
         .ok()
@@ -1422,12 +1432,12 @@ fn new_request(
         .filter(|c| !c.argv.is_empty());
     let reason = req["reason"]
         .as_str()
-        .map(|s| phone::clean_label(s.trim(), 200))
+        .map(|s| phone::marked(s.trim(), 200))
         .filter(|s| !s.is_empty());
     let (app, host) = requester(pid);
     let program = command.as_ref().and_then(|c| history::program(&c.argv));
     let dir = project.as_deref().unwrap_or(cwd);
-    let r = phone::Request {
+    let mut r = phone::Request {
         v: 1,
         id: util::random_hex(16),
         vault: a.v.cfg.id.clone(),
@@ -1437,7 +1447,7 @@ fn new_request(
         max_ttl,
         project: project
             .as_ref()
-            .map(|p| phone::clean_label(&p.display().to_string(), 200)),
+            .map(|p| phone::marked(&p.display().to_string(), usize::MAX)),
         process: describe(pid),
         app: app.clone(),
         host,
@@ -1446,13 +1456,14 @@ fn new_request(
         created: now,
         expires: now + wait.as_secs(),
     };
+    let text = r.text()?;
     Ok(Pending {
         id: r.id.clone(),
         items: need.iter().map(|(m, c)| (m.name.clone(), *c)).collect(),
         scope: Scope::Project(project.clone()),
         deadline: Instant::now() + wait,
         max_ttl,
-        request: serde_json::to_string(&r)?,
+        request: text,
         key,
         outcome: None,
         event: Event {
