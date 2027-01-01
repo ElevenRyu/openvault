@@ -609,6 +609,20 @@ fn fake_touch_id(e: &Env) -> PathBuf {
     bin
 }
 
+/// What the Touch ID child of `openvault run` does, with [`fake_touch_id`]. Started by
+/// the test, because `run` does not offer it while the screen of the testing Mac is locked.
+#[cfg(target_os = "macos")]
+fn touch_id(e: &Env, bin: &std::path::Path, id: &str, name: &str) {
+    let mut c = e.cmd(false);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    c.env("PATH", path).env_remove("OPENVAULT_NO_PROMPT");
+    let mut c = c.arg("__approve").stdin(Stdio::piped()).spawn().unwrap();
+    let input = format!("{id}\n{name}\n");
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let (ok, _, err) = finish(c);
+    assert!(ok, "{err}");
+}
+
 /// Any syntactically valid identity will do: bech32, prefix `age-plugin-se-`.
 #[cfg(target_os = "macos")]
 fn plugin_identity() -> String {
@@ -713,6 +727,9 @@ fn the_ios_app_code_speaks_the_same_protocol() {
         .arg(&bin)
         .arg(ios.join("OpenVault/Protocol.swift"))
         .arg(ios.join("OpenVault/Transport.swift"))
+        .arg(ios.join("OpenVault/Shown.swift"))
+        .arg(ios.join("OpenVault/History.swift"))
+        .arg(ios.join("Shared/PushOutcome.swift"))
         .arg(ios.join("harness/main.swift"))
         .status()
         .expect("swiftc (Xcode command line tools)");
@@ -763,6 +780,8 @@ fn the_ios_app_code_speaks_the_same_protocol() {
     assert!(rest.contains(&code), "app shows {code}, Mac: {rest}");
     assert!(en.wait().unwrap().success());
 
+    assert_eq!(say("check"), "ok");
+
     // Several rounds: ECDSA signatures come in high-S and low-S form.
     for _ in 0..6 {
         let c = e.run("A=a/one,B=a/two");
@@ -774,6 +793,25 @@ fn the_ios_app_code_speaks_the_same_protocol() {
     assert_eq!(say("approve 600"), "ok");
     assert!(finish(c).0);
     assert!(finish(e.run("A=a/one")).0);
+    // An answer that comes too late tells how the request really ended, and the history
+    // has it. (`openvault lock` ends the window of the approval before.)
+    let bin = fake_touch_id(&e);
+    fs::write(e.root.join("touch"), "").unwrap();
+    for late in ["answer 900", "answer deny"] {
+        assert!(e.cmd(false).arg("lock").status().unwrap().success());
+        let c = e.run("A=a/one");
+        let id = say("hold");
+        touch_id(&e, &bin, &id, "a/one");
+        assert!(finish(c).0, "the Mac had approved it");
+        assert_eq!(say(late), "late: Already approved on the Mac");
+    }
+    // While it waits, a refused answer leaves it waiting.
+    assert!(e.cmd(false).arg("lock").status().unwrap().success());
+    let c = e.run("A=a/one");
+    say("hold");
+    assert!(say("answer 99999").contains("longer than allowed"));
+    assert_eq!(say("answer deny"), "accepted");
+    assert!(!finish(c).0);
     // The push address, with the environment read from the signing profile.
     let profile = e.root.join("embedded.mobileprovision");
     for env in ["development", "production"] {
@@ -792,8 +830,358 @@ fn the_ios_app_code_speaks_the_same_protocol() {
         assert_eq!(say("deny"), "ok");
         assert!(!finish(c).0);
     }
+    // What the request says beyond the name, and what became of all of them.
+    let mut c = e.cmd(false);
+    let args = ["run", "--only", "a/two", "--reason", "Looks at it", "--"];
+    let c = c.args(args).args(["sh", "-c", "exit 0"]).spawn().unwrap();
+    assert_eq!(say("show"), "sh -c 'exit 0' | Looks at it |");
+    assert_eq!(say("approve 0"), "ok");
+    assert!(finish(c).0);
+    let h = say("history");
+    assert!(
+        h.starts_with("approved:iphone denied:iphone denied:iphone denied:iphone approved:touch-id approved:touch-id approved:iphone"),
+        "{h}"
+    );
+    let ended = openvault::history::Event {
+        id: "r1".into(),
+        result: "approved".into(),
+        how: Some("touch-id".into()),
+        ttl: Some(900),
+        ..Default::default()
+    };
+    let key = l["key"].as_str().unwrap();
+    let sealed = openvault::phone::seal_outcome(key, &ended).unwrap();
+    assert_eq!(
+        say(&format!("outcome r1 {sealed}")),
+        "approved touch-id 900"
+    );
+    // For another request, or by somebody without the pairing key.
+    assert_eq!(say(&format!("outcome r2 {sealed}")), "nothing");
+    let other = openvault::phone::seal_outcome(&"00".repeat(32), &ended).unwrap();
+    assert_eq!(say(&format!("outcome r1 {other}")), "nothing");
     let _ = app.kill();
     let _ = app.wait();
+}
+
+// -------------------------------------------- what was asked, how it ended
+
+impl Phone {
+    fn events(&self) -> Vec<Value> {
+        let r = self.try_call(&json!({"op": "pending", "since": 0}));
+        let r = r.expect("the Mac answers after a request too");
+        r["events"].as_array().unwrap().clone()
+    }
+
+    /// The newest event, once there are `n`.
+    fn event(&self, n: usize) -> Value {
+        let t = Instant::now();
+        loop {
+            let e = self.events();
+            if e.len() >= n {
+                assert_eq!(e.len(), n, "{e:?}");
+                return e[n - 1].clone();
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "{e:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[test]
+fn a_request_says_who_wants_what_and_marks_what_is_missing() {
+    let e = Env::new(&[("a/one", "value-0001", &["--desc", "Publishes the site"])]);
+    let ph = e.enroll();
+    let long = "x".repeat(20_000);
+    let mut c = e.cmd(false);
+    c.args([
+        "run",
+        "--only",
+        "a/one",
+        "--reason",
+        "Only\u{1b} a test",
+        "--",
+    ])
+    .args(["sh", "-c", "exit 0", &long]);
+    let c = c.spawn().unwrap();
+    let text = ph.wait();
+    let r: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(r["items"][0]["note"], "Publishes the site");
+    assert_eq!(r["reason"], "Only⟨U+001B⟩ a test");
+    let argv = r["command"]["argv"].as_array().unwrap();
+    assert_eq!(argv[..3], [json!("sh"), json!("-c"), json!("exit 0")]);
+    let sent = argv[3].as_str().unwrap().len() as u64;
+    assert_eq!(sent + r["command"]["cut"].as_u64().unwrap(), 20_000);
+    assert_eq!(r["command"]["dir"], e.root.display().to_string());
+
+    // Version 1.0 of the app: these fields, the others ignored, and the same answer.
+    assert_eq!(r["v"], 1);
+    for k in [
+        "id",
+        "vault",
+        "eph",
+        "process",
+        "default_ttl",
+        "max_ttl",
+        "expires",
+    ] {
+        assert!(!r[k].is_null(), "{k}");
+    }
+    let old = ph.try_call(&json!({"op": "pending"})).unwrap();
+    assert!(old["events"].is_null(), "only on request");
+    // The new fields are covered by the signature like the old ones.
+    let forged = text.replace(" a test", " a text");
+    let no = ph.try_call(&ph.approval(&forged, 0)).unwrap();
+    assert_eq!(no["ok"], false);
+    assert_eq!(ph.try_call(&ph.approval(&text, 0)).unwrap()["ok"], true);
+    assert!(finish(c).0);
+}
+
+/// Two projects must not look the same on the phone, and nothing may be missing unseen.
+#[test]
+fn paths_are_whole_and_shortened_words_say_so() {
+    let desc = "d".repeat(90);
+    let e = Env::new(&[("a/one", "value-0001", &["--desc", &desc])]);
+    let ph = e.enroll();
+    let ask = |dir: &PathBuf, reason: &str| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(".openvault.toml"),
+            "[env]\nA = \"secret://a/one\"\n",
+        )
+        .unwrap();
+        let mut c = e.cmd(false);
+        c.current_dir(dir)
+            .args(["run", "--only", "a/one", "--reason", reason]);
+        c.args(["--", "true"]).spawn().unwrap()
+    };
+    // The old limit of 200 characters ended right after `website`.
+    let base = e
+        .root
+        .join("x".repeat(200 - e.root.display().to_string().len() - 9));
+    for name in ["website-evil", "web\nsite"] {
+        let dir = base.join(name);
+        let c = ask(&dir, &"r".repeat(203));
+        let text = ph.wait();
+        let r: Value = serde_json::from_str(&text).unwrap();
+        let shown = dir.display().to_string().replace('\n', "⟨⏎⟩");
+        assert_eq!(r["project"], shown);
+        assert_eq!(r["reason"], "r".repeat(200) + "⟨+3⟩");
+        assert_eq!(r["items"][0]["note"], "d".repeat(80) + "⟨+10⟩");
+        let deny = json!({"op": "deny", "id": r["id"]});
+        assert_eq!(ph.try_call(&deny).unwrap()["ok"], true);
+        assert!(!finish(c).0);
+    }
+}
+
+/// Version 1.0 of the app reads 1 MiB. As many requests as can wait, each as large as it
+/// gets, must fit, or they would hide the one that the owner is looking for.
+#[test]
+fn large_requests_do_not_hide_others() {
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let big = "\u{1}".repeat(20_000);
+    let run = |arg: &str| {
+        let mut c = e.cmd(false);
+        c.args(["run", "--only", "a/one", "--", "true", arg]);
+        c.spawn().unwrap()
+    };
+    let mut all: Vec<Child> = (0..15).map(|_| run(&big)).collect();
+    all.push(run("small"));
+    let t = Instant::now();
+    let (size, requests) = loop {
+        let mut s = TcpStream::connect(ph.addr).ok();
+        let mut line = String::new();
+        if let Some(s) = &mut s {
+            let ask = json!({"op": "pending"});
+            let ask = chan_seal(&ph.pair_key, &ph.vault, Dir::ToMac, &ask).unwrap();
+            s.write_all(format!("{ask}\n").as_bytes()).unwrap();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            let r = chan_open(&ph.pair_key, &ph.vault, Dir::ToPhone, &line).unwrap();
+            let r = r["requests"].as_array().unwrap().clone();
+            if r.len() == 16 {
+                break (line.len(), r);
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{}", line.len());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(size < 1 << 20, "{size}");
+    let parsed = requests.iter().map(|r| {
+        let r: Value = serde_json::from_str(r.as_str().unwrap()).unwrap();
+        let arg = r["command"]["argv"][1].as_str().unwrap();
+        (
+            arg.chars().count() as u64,
+            r["command"]["cut"].as_u64().unwrap(),
+        )
+    });
+    let (small, large): (Vec<_>, Vec<_>) = parsed.partition(|(_, cut)| *cut == 0);
+    assert_eq!(small, [(5, 0)]);
+    assert!(large
+        .iter()
+        .all(|(sent, cut)| sent + cut == 20_000 && *sent > 1000));
+    for mut c in all {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+}
+
+#[test]
+fn the_history_tells_how_every_request_ended_but_not_the_arguments() {
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let run = |wait: &str| {
+        let mut c = e.cmd(false);
+        c.env("OPENVAULT_PHONE_TIMEOUT", wait)
+            .args(["run", "--only", "a/one", "--", "/bin/sh", "-c"])
+            .arg("exit 0 # hunter2");
+        c.spawn().unwrap()
+    };
+    let c = run("20s");
+    let id = |t: String| serde_json::from_str::<Value>(&t).unwrap()["id"].clone();
+    let first = id(ph.wait());
+    let deny = json!({"op": "deny", "id": first});
+    assert_eq!(ph.try_call(&deny).unwrap()["ok"], true);
+    assert!(!finish(c).0);
+    let ev = ph.event(1);
+    assert_eq!(
+        (&ev["id"], &ev["result"], &ev["how"], &ev["device"]),
+        (
+            &first,
+            &json!("denied"),
+            &json!("iphone"),
+            &json!("Test iPhone")
+        )
+    );
+    assert_eq!(ev["program"], "sh");
+    assert_eq!(ev["dir"], e.root.display().to_string());
+
+    assert!(!finish(run("1s")).0);
+    assert_eq!(ph.event(2)["result"], "expired");
+
+    let mut gone = run("20s");
+    ph.wait();
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    assert_eq!(ph.event(3)["result"], "cancelled");
+
+    // One answer for two: the second says that it was covered.
+    let (a, b) = (run("20s"), run("20s"));
+    let t = Instant::now();
+    while ph
+        .try_call(&json!({"op": "pending"}))
+        .map_or(0, |r| r["requests"].as_array().unwrap().len())
+        < 2
+    {
+        assert!(t.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ph.approve(60)["ok"], true);
+    assert!(finish(a).0 && finish(b).0);
+    ph.event(5);
+    let mut how: Vec<_> = ph.events()[3..].iter().map(|e| e["how"].clone()).collect();
+    how.sort_by_key(Value::to_string);
+    assert_eq!(how, ["earlier", "iphone"]);
+
+    // Neither a value nor an argument, on the Mac or on the way.
+    let all = e.audit() + &format!("{:?}", ph.events());
+    assert!(!all.contains("hunter2") && !all.contains("value-0001"));
+    // The port is free again when openvault itself needs it.
+    let mut c = e.cmd(false);
+    let out = c.args(["phone", "push"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cannot listen"));
+}
+
+/// The owner's complaint: Touch ID on the Mac, then a push, and nothing that says it
+/// was approved already.
+#[cfg(target_os = "macos")]
+#[test]
+fn approved_on_the_mac_first_then_the_push_is_opened() {
+    let e = Env::new(&[("a/one", "value-0001", &[]), ("a/two", "value-0002", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    apns::set_up(&e, &ph, &s);
+    let bin = fake_touch_id(&e);
+    fs::write(e.root.join("touch"), "").unwrap();
+    let touch = |r: &Request| touch_id(&e, &bin, &r.id, &r.items[0].name);
+
+    let c = apns::run(&e, &s);
+    let r: Request = serde_json::from_str(&ph.wait()).unwrap();
+    let ring = s.next();
+    assert_eq!(ring.body["id"], r.id);
+    touch(&r);
+    assert!(finish(c).0);
+
+    // The notification is replaced, without a sound, and Apple learns no more than that.
+    let over = s.next();
+    assert_eq!(over.headers["apns-collapse-id"], r.id);
+    assert_eq!(ring.headers["apns-collapse-id"], r.id);
+    let sealed = over.body["outcome"].as_str().unwrap();
+    assert_eq!(
+        over.body,
+        json!({"aps": {"alert": {"title": "OpenVault",
+            "body": "Nothing to do: this request is no longer waiting."},
+            "interruption-level": "passive", "mutable-content": 1},
+            "id": r.id, "mac": tag(&ph), "outcome": sealed})
+    );
+    assert_eq!(sealed.len(), 252, "always the same length");
+
+    // The app is opened later than the two seconds that the Mac used to listen.
+    std::thread::sleep(Duration::from_secs(3));
+    let ev = ph.event(1);
+    assert_eq!(ev["id"], r.id);
+    assert_eq!(
+        (&ev["result"], &ev["how"], &ev["ttl"]),
+        (&json!("approved"), &json!("touch-id"), &json!(900))
+    );
+
+    // With somebody at the Mac the phone rings only after a while, so Touch ID at once
+    // leaves no notification at all.
+    let ask = || {
+        let dir = fs::read_dir(e.root.join("r")).unwrap().flatten();
+        let sock = dir
+            .map(|f| f.path())
+            .find(|p| p.extension().is_some_and(|x| x == "sock"));
+        let mut c = std::os::unix::net::UnixStream::connect(sock.unwrap()).unwrap();
+        let m = json!({"op": "request", "names": ["a/two"], "cwd": e.root, "phone": true,
+            "at_mac": true, "wait": 20});
+        writeln!(c, "{m}").unwrap();
+        c
+    };
+    let t = Instant::now();
+    let asked = ask();
+    let r: Request = serde_json::from_str(&ph.wait()).unwrap();
+    assert_eq!(s.next().body["id"], r.id);
+    assert!(t.elapsed() > Duration::from_secs(7), "{:?}", t.elapsed());
+    drop(asked);
+    assert_eq!(s.next().body["id"], r.id, "cancelled");
+    let asked = ask();
+    let r: Request = serde_json::from_str(&ph.wait()).unwrap();
+    touch(&r);
+    assert_eq!(ph.event(3)["how"], "touch-id");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.got.try_recv().is_err());
+    drop(asked);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_push_of_an_expired_request_is_replaced_too() {
+    let e = Env::new(&[("a/one", "value-0001", &[])]);
+    let ph = e.enroll();
+    let s = apns::server();
+    apns::set_up(&e, &ph, &s);
+    let mut c = e.cmd(false);
+    c.env("OPENVAULT_TEST_APNS", &s.url)
+        .env("OPENVAULT_PHONE_TIMEOUT", "1s")
+        .args(["run", "--only", "a/one", "--", "true"]);
+    assert!(!finish(c.spawn().unwrap()).0);
+    let (ring, over) = (s.next(), s.next());
+    assert_eq!(ring.body["id"], over.body["id"]);
+    assert_eq!(
+        over.headers["apns-collapse-id"],
+        over.body["id"].as_str().unwrap()
+    );
+    assert!(over.body["outcome"].is_string());
 }
 
 // ------------------------------------------------------ push notifications

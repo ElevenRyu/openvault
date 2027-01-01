@@ -28,11 +28,11 @@ struct PhoneKeys {
 
     static func create() throws -> PhoneKeys {
         guard SecureEnclave.isAvailable else {
-            throw ProtocolError("This device has no Secure Enclave.")
+            throw ProtocolError(String(localized: "This device has no Secure Enclave."))
         }
         var why: NSError?
         guard LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &why)
-        else { throw ProtocolError(why?.localizedDescription ?? "Face ID is not set up.") }
+        else { throw ProtocolError(why?.localizedDescription ?? String(localized: "Face ID is not set up.")) }
         let s = try SecureEnclave.P256.Signing.PrivateKey(accessControl: accessControl())
         let k = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: accessControl())
         return PhoneKeys(
@@ -61,7 +61,7 @@ struct Enrollment: Codable, Identifiable {
     }
 
     var name: String {
-        custom ?? reported ?? Pairing.label(pairing.name) ?? "Mac at \(pairing.host)"
+        custom ?? reported ?? Pairing.label(pairing.name) ?? String(localized: "Mac at \(pairing.host)")
     }
 
     /// With the address when another Mac goes by the same name.
@@ -91,8 +91,7 @@ struct Enrollment: Codable, Identifiable {
             st = SecItemAdd(q as CFDictionary, nil)
         }
         guard st == errSecSuccess else {
-            throw ProtocolError(
-                "Could not save the pairing (\(st)). The phone needs a passcode.")
+            throw ProtocolError(String(localized: "Could not save the pairing (\(st)). The phone needs a passcode."))
         }
     }
 
@@ -133,7 +132,7 @@ struct Enrollment: Codable, Identifiable {
         guard
             try await ctx.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
-        else { throw ProtocolError("Not approved.") }
+        else { throw ProtocolError(String(localized: "Not approved.")) }
         let signKey = try SecureEnclave.P256.Signing.PrivateKey(
             dataRepresentation: sign, authenticationContext: ctx)
         let sealKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(

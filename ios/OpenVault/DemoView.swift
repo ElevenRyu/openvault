@@ -5,8 +5,8 @@ import LocalAuthentication
 import SwiftUI
 
 struct DemoView: View {
-    static let mac = "Demo Mac"
-    static let notice = "Demo with sample data. Nothing is sent or unlocked."
+    static let mac = String(localized: "Demo Mac")
+    static let notice = String(localized: "Demo with sample data. Nothing is sent or unlocked.")
 
     let exit: () -> Void
     @State private var waiting = Self.requests()
@@ -37,12 +37,12 @@ struct DemoView: View {
     private var finished: some View {
         Page {
             Status(
-                title: approved == true ? "Approved" : "Denied",
+                title: approved == true ? String(localized: "Approved") : String(localized: "Denied"),
                 detail: Self.notice
             ) {
                 Image(systemName: approved == true ? "checkmark.circle" : "xmark.circle")
                     .font(.system(size: 64, weight: .thin))
-                    .foregroundStyle(approved == true ? .green : .red)
+                    .foregroundStyle(approved == true ? Color.primary : .red)
             }
             .frame(maxHeight: .infinity)
         } actions: {
@@ -61,7 +61,7 @@ struct DemoView: View {
         let context = LAContext()
         if ttl != nil, context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) {
             let ok = try? await context.evaluatePolicy(
-                .deviceOwnerAuthentication, localizedReason: "Try an approval. Nothing is unlocked.")
+                .deviceOwnerAuthentication, localizedReason: String(localized: "Try an approval. Nothing is unlocked."))
             if ok != true { return }
         }
         approved = ttl != nil
@@ -71,23 +71,33 @@ struct DemoView: View {
 
     private static func requests() -> [Waiting] {
         [
-            request("1", ["demo/github-token"], "~/projects/website", "npm run deploy"),
             request(
-                "2", ["demo/database-url", "demo/payments-key"], "~/projects/shop",
-                "python migrate.py"),
+                "1", ["demo/github-token": String(localized: "Publishes the website")], "website",
+                ["npm", "run", "deploy"], reason: String(localized: "Publish the new start page")),
+            request(
+                "2",
+                [
+                    "demo/database-url": String(localized: "Orders database"),
+                    "demo/payments-key": String(localized: "Payments, live"),
+                ], "shop", ["python", "migrate.py", "--all"], reason: nil),
         ]
     }
 
     private static func request(
-        _ id: String, _ names: [String], _ project: String, _ process: String
+        _ id: String, _ names: KeyValuePairs<String, String>, _ project: String,
+        _ command: [String], reason: String?
     ) -> Waiting {
         let items = names.map {
-            RequestItem(name: $0, confirm: $0.hasSuffix("payments-key"), once: false, enc: "", ct: "")
+            RequestItem(
+                name: $0.key, confirm: $0.key.hasSuffix("payments-key"), once: false, note: $0.value,
+                enc: "", ct: "")
         }
+        let folder = "/Users/demo/projects/\(project)"
         let r = ApprovalRequest(
             v: 1, id: id, vault: "demo", eph: "", items: items, defaultTtl: 900, maxTtl: 3600,
-            project: project, process: process,
-            expires: UInt64(Date().timeIntervalSince1970) + 599)
+            project: folder, process: "openvault < zsh < claude < Terminal", app: "Claude Code",
+            host: "Terminal", command: ShownCommand(argv: command, dir: folder, cut: 0),
+            reason: reason, expires: UInt64(Date().timeIntervalSince1970) + 299)
         return Waiting(request: r, text: "", mac: "demo")
     }
 }

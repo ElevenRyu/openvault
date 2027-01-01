@@ -10,7 +10,13 @@ account, no server of ours, no analytics, no advertising and no third-party code
   Removing a Mac in the app deletes them; deleting the app alone may leave them in the iOS
   Keychain. When pairing, the iPhone tells your Mac its device name.
 * **Names of secrets.** A request from your Mac lists the names of the secrets it wants to
-  use, the project folder and the program. The app shows them and does not store them.
+  use, your description of them, the project folder, the program and its command. The app
+  shows the command and the description and does not store them.
+* **History.** The Mac's audit log records how each request ended: the names of the secrets,
+  the program, the folder, when, and whether you used Touch ID or the iPhone. The app copies
+  that from your Macs and keeps it for 90 days, readable only while the iPhone is unlocked
+  and not part of a backup. Never a value, never the arguments of a command. *Clear* in
+  the history deletes the copy, and so does removing the Mac.
 * **Secret values** are never sent to the iPhone. They stay on the Mac, unless you turn on
   `openvault sync`: then encrypted copies go to your own iCloud Drive.
 * **Face ID** is handled by iOS. The app never sees biometric data.
@@ -25,7 +31,8 @@ account, no server of ours, no analytics, no advertising and no third-party code
   sentence, a random request id, a tag for the pairing and what any push sender shows: the
   phone's push address, the app's identifier, when the request expires, your developer key and
   team ids and your Mac's internet address. Never a secret, a secret's name, a project or a
-  command.
+  command. When the request is over, Apple receives a second fixed sentence and how it ended,
+  encrypted for your iPhone.
 
 We receive none of this.
 

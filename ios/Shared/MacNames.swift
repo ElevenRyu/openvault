@@ -1,42 +1,58 @@
-// The names of the paired Macs, shared with the notification extension: a push
-// only carries a tag (`Pairing.tag`), so that Apple never learns a name. Nothing
-// secret is in the shared Keychain group. Without the group (an app built without
-// push notifications) these calls do nothing.
+// What the notification extension knows of the paired Macs, in a Keychain group shared
+// with it: a push only carries a tag (`Pairing.tag`), so that Apple never learns a name.
+// The name, and a key that only opens how a request ended (`PushOutcome`). No secret, no
+// pairing key. Without the group (an app built without push notifications) these calls
+// do nothing.
 
 import Foundation
 import Security
 
 enum MacNames {
-    private static func query(_ tag: String) -> [CFString: Any]? {
+    private static let name = "openvault.macname"
+    private static let key = "openvault.pushkey"
+
+    private static func query(_ service: String, _ tag: String) -> [CFString: Any]? {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "OVSharedGroup") as? String
         else { return nil }
         return [
             kSecClass: kSecClassGenericPassword,
-            kSecAttrService: "openvault.macname",
+            kSecAttrService: service,
             kSecAttrAccount: tag,
             kSecAttrAccessGroup: group,
         ]
     }
 
-    static func set(_ name: String, tag: String) {
-        guard var q = query(tag) else { return }
+    private static func write(_ data: Data, _ service: String, _ tag: String) {
+        guard var q = query(service, tag) else { return }
         SecItemDelete(q as CFDictionary)
         // Notifications arrive while the phone is locked.
         q[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        q[kSecValueData] = Data(name.utf8)
+        q[kSecValueData] = data
         SecItemAdd(q as CFDictionary, nil)
     }
 
-    static func get(tag: String) -> String? {
-        guard var q = query(tag) else { return nil }
+    private static func read(_ service: String, _ tag: String) -> Data? {
+        guard var q = query(service, tag) else { return nil }
         q[kSecReturnData] = true
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data
-        else { return nil }
-        return String(data: d, encoding: .utf8)
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
     }
 
+    static func set(_ text: String, pushKey: Data, tag: String) {
+        write(Data(text.utf8), name, tag)
+        write(pushKey, key, tag)
+    }
+
+    static func get(tag: String) -> String? {
+        read(name, tag).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    static func pushKey(tag: String) -> Data? { read(key, tag) }
+
     static func delete(tag: String) {
-        if let q = query(tag) { SecItemDelete(q as CFDictionary) }
+        for s in [name, key] {
+            if let q = query(s, tag) { SecItemDelete(q as CFDictionary) }
+        }
     }
 }

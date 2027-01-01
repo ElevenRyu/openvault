@@ -23,7 +23,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -52,7 +52,17 @@ pub const MAX_TTL: Duration = Duration::from_secs(8 * 3600);
 /// Most items one phone request may list, so the owner can actually read them.
 pub const MAX_ITEMS: usize = 32;
 
+/// Bytes of a command that go to the phone.
+pub const MAX_COMMAND: usize = 8 * 1024;
+
 const MAX_LINE: u64 = 256 * 1024;
+/// Most bytes of one request, as it is quoted inside an answer. Sixteen of them
+/// (`MAX_PENDING`), twice as long in hex, fit into the 1 MiB that version 1.0 of the
+/// app reads. Otherwise a few large requests would hide all the others.
+pub const MAX_REQUEST: usize = 32_000;
+/// Longest path in a request. A longer one is refused, never cut: its end tells
+/// which folder it is.
+pub const MAX_PATH: usize = 4096;
 const MAX_CONNECTIONS: usize = 8;
 const WRAP_INFO: &str = "openvault-wrap-v1:";
 const APPROVE_INFO: &[u8] = b"openvault-approve-v1";
@@ -305,8 +315,52 @@ pub struct Item {
     /// Approved for a single use whatever window is chosen (also covers a
     /// project's `confirm_tags`; enforced by the agent).
     pub once: bool,
+    /// The owner's description of the secret. Unlike the name, only the Mac's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub enc: String,
     pub ct: String,
+}
+
+/// The command that gets the secrets, as the requesting openvault process says it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CommandLine {
+    pub argv: Vec<String>,
+    /// Its working directory.
+    pub dir: String,
+    /// Characters at the end that did not fit. The phone must say so.
+    #[serde(default)]
+    pub cut: u64,
+}
+
+impl CommandLine {
+    pub fn new(argv: &[String], dir: &Path, cut: u64) -> Self {
+        Self::within(MAX_COMMAND, argv, dir, cut)
+    }
+
+    fn within(max: usize, argv: &[String], dir: &Path, cut: u64) -> Self {
+        let (mut left, mut cut, mut out) = (max, cut, vec![]);
+        for a in argv {
+            let mut end = a.len().min(left);
+            while !a.is_char_boundary(end) {
+                end -= 1;
+            }
+            // Also limits the number of (empty) arguments.
+            left -= end.max(left.min(1));
+            let missing = a[end..].chars().count() as u64;
+            cut = cut.saturating_add(missing);
+            if end > 0 || (a.is_empty() && left > 0) {
+                out.push(a[..end].to_string());
+            } else if missing == 0 {
+                cut = cut.saturating_add(1);
+            }
+        }
+        CommandLine {
+            argv: out,
+            dir: dir.display().to_string(),
+            cut,
+        }
+    }
 }
 
 /// What the phone shows and signs. Sent as an exact string, whose hash binds
@@ -325,8 +379,40 @@ pub struct Request {
     /// Reported by the Mac; the phone labels them as such.
     pub project: Option<String>,
     pub process: String,
+    /// The agent or app that asked, as far as the Mac can tell from the processes, and
+    /// the app that runs in. Version 1.0 of the phone app ignores these four.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandLine>,
+    /// Why, in the requester's own words. Nobody checked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub created: u64,
     pub expires: u64,
+}
+
+impl Request {
+    /// The exact text for the phone. A command that is too large in this form (control
+    /// characters take seven times their size) is cut further, which the phone says.
+    pub fn text(&mut self) -> Result<String> {
+        let mut max = MAX_COMMAND;
+        loop {
+            let text = serde_json::to_string(self)?;
+            if serde_json::to_string(&text)?.len() <= MAX_REQUEST {
+                return Ok(text);
+            }
+            max /= 2;
+            match &mut self.command {
+                Some(c) if max >= 256 => {
+                    *c = CommandLine::within(max, &c.argv, Path::new(&c.dir), c.cut)
+                }
+                _ => bail!("this request is too large for the phone; approve it at the Mac"),
+            }
+        }
+    }
 }
 
 pub struct RequestKey(ReplySecret);
@@ -568,6 +654,25 @@ pub fn push_tag(pair_key: &str) -> String {
     util::sha256_hex(format!("openvault-push-tag-v1\n{pair_key}").as_bytes())[..16].to_string()
 }
 
+/// How a request ended, for the push that replaces its notification. Sealed with a key
+/// that only this pairing knows and always equally long: Apple learns nothing from it.
+pub fn seal_outcome(pair_key: &str, e: &crate::history::Event) -> Result<String> {
+    let key = Sha256::digest(format!("openvault-push-seal-v1\n{pair_key}"));
+    let text = json!({"result": e.result, "how": e.how, "ttl": e.ttl, "at": e.at}).to_string();
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow!("OS RNG failed: {e}"))?;
+    let ct = ChaCha20Poly1305::new(&key)
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: format!("{text:<160}").as_bytes(),
+                aad: format!("openvault-push-outcome-v1:{}", e.id).as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow!("seal failed"))?;
+    Ok(util::base64(&[&nonce[..], &ct].concat(), false, true))
+}
+
 pub fn render_qr(text: &str) -> Result<String> {
     let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)?;
     let (width, modules) = (code.width(), code.to_colors());
@@ -603,6 +708,24 @@ fn draw_qr(width: usize, dark: impl Fn(usize, usize) -> bool) -> String {
 fn valid_point(hex: &str) -> bool {
     unhex(hex)
         .is_some_and(|b| b.len() == 65 && p256::ecdsa::VerifyingKey::from_sec1_bytes(&b).is_ok())
+}
+
+/// For text that somebody decides by: single line, and whatever is missing or not
+/// printable leaves a mark, like those of the app (ios/OpenVault/Shown.swift).
+pub fn marked(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars().take(max) {
+        match c {
+            '\n' => out += "⟨⏎⟩",
+            '\t' => out += "⟨⇥⟩",
+            c if c.is_control() => out += &format!("⟨U+{:04X}⟩", c as u32),
+            c => out.push(c),
+        }
+    }
+    match s.chars().skip(max).count() {
+        0 => out,
+        n => out + &format!("⟨+{n}⟩"),
+    }
 }
 
 /// Printable, short, single line: for text that came from the other device.

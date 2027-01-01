@@ -51,6 +51,9 @@ pub struct Entry {
     pub via: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent: Vec<String>,
+    /// What became of a request, for the phone's history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<crate::history::Event>,
     pub prev: String,
 }
 
@@ -61,6 +64,24 @@ pub fn record(
     ok: bool,
     detail: Option<String>,
     via: &str,
+) -> Result<()> {
+    append(home, op, refs, ok, detail, via, None)
+}
+
+/// One line that says what became of a request.
+pub fn record_event(home: &Path, e: &crate::history::Event, via: &str) -> Result<()> {
+    let ok = e.result == crate::history::APPROVED;
+    append(home, "answer", &e.items, ok, None, via, Some(e.clone()))
+}
+
+fn append(
+    home: &Path,
+    op: &str,
+    refs: &[String],
+    ok: bool,
+    detail: Option<String>,
+    via: &str,
+    event: Option<crate::history::Event>,
 ) -> Result<()> {
     let agent = AGENT_MARKERS
         .iter()
@@ -102,6 +123,7 @@ pub fn record(
         uid: platform::euid(),
         via: via.to_string(),
         agent,
+        event,
         prev,
     };
     let mut line = serde_json::to_string(&e)?;

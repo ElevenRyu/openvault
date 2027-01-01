@@ -123,7 +123,7 @@ struct PairView: View {
         paired.first { $0.pairing.addr == e.pairing.addr }
     }
 
-    private func title(_ s: String) -> some View {
+    private func title(_ s: LocalizedStringKey) -> some View {
         Text(s).font(.title.weight(.semibold)).accessibilityAddTraits(.isHeader)
     }
 
@@ -161,7 +161,7 @@ struct PairView: View {
                         "sign_pk": k.signPublic.hex, "seal_pk": k.sealPublic.hex,
                     ], p)
                 guard r["ok"] as? Bool == true else {
-                    throw ProtocolError(r["error"] as? String ?? "The Mac refused.")
+                    throw ProtocolError(r["error"] as? String ?? String(localized: "The Mac refused."))
                 }
                 candidate = (
                     Enrollment(pairing: p, sign: k.sign, seal: k.seal),

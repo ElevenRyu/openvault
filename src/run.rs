@@ -35,6 +35,9 @@ pub struct Request {
     pub cwd: PathBuf,
     /// The environment the child would inherit (used for `secret://` resolution).
     pub inherited: Vec<(String, String)>,
+    /// What will run, and why in the requester's words: shown on the phone.
+    pub command: Vec<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,7 +191,7 @@ pub fn prepare(v: &Vault, mk: &MetaKeys, req: &Request, via: &str) -> Result<Pre
             auth: Auth::Environment,
         });
     }
-    let (plain, auth) = session::values(v, mk, &names, &req.cwd, confirm).inspect_err(|e| {
+    let (plain, auth) = session::values(v, mk, &names, req, confirm).inspect_err(|e| {
         let _ = audit::record(
             &v.home,
             "run",

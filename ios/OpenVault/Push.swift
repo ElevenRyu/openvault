@@ -16,6 +16,19 @@ struct Tapped: Equatable {
     var address: [String: String]?
     /// The request of the notification that was tapped, until it is found or gone.
     var opened: Tapped?
+    /// How requests ended, sealed, by their id: from pushes that arrived since the launch.
+    private(set) var outcomes: [String: String] = [:]
+
+    fileprivate func note(_ info: [AnyHashable: Any]) {
+        if let id = info["id"] as? String, let o = info["outcome"] as? String { outcomes[id] = o }
+    }
+
+    /// The app is open: read what the notifications say, then take them away.
+    func collect() async {
+        let center = UNUserNotificationCenter.current()
+        for n in await center.deliveredNotifications() { note(n.request.content.userInfo) }
+        center.removeAllDeliveredNotifications()
+    }
 
     /// Only if the owner allowed notifications before.
     func registerIfAllowed() async {
@@ -78,7 +91,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let info = r.notification.request.content.userInfo
         let tapped = (info["id"] as? String).map { Tapped(request: $0, mac: info["mac"] as? String) }
         // Always called on the main thread.
-        MainActor.assumeIsolated { Push.shared.opened = tapped }
+        MainActor.assumeIsolated {
+            Push.shared.note(info)
+            Push.shared.opened = tapped
+        }
         done()
     }
 }

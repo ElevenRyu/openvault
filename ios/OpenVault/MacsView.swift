@@ -60,7 +60,7 @@ struct MacsView: View {
                 Button("Cancel", role: .cancel) {}
             }
             .confirmationDialog(
-                "Remove \(removing?.name ?? "this Mac")?", isPresented: present($removing),
+                "Remove \(removing?.name ?? String(localized: "this Mac"))?", isPresented: present($removing),
                 titleVisibility: .visible, presenting: removing
             ) { mac in
                 Button("Remove", role: .destructive) { remove(mac) }

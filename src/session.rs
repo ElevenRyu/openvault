@@ -29,16 +29,18 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use age::x25519;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::apns;
 use crate::audit;
+use crate::history::{self, Event};
 use crate::names;
 use crate::phone;
 use crate::platform::{self, SecretBuf};
@@ -51,6 +53,11 @@ use crate::vault::{self, Meta, MetaKeys, Vault};
 pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
 /// Hard limit for any grant.
 pub const MAX_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Somebody at the Mac can use Touch ID at once. Ring the phone only if that does not
+/// happen, so that an answer at the Mac does not leave a notification behind.
+const RING_AFTER: Duration = Duration::from_secs(8);
+/// How long the phone can still ask what became of the last request.
+const LINGER: Duration = Duration::from_secs(10 * 60);
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 const MAX_NAMES: usize = 256;
 const MAX_PENDING: usize = 16;
@@ -413,9 +420,10 @@ pub fn values(
     v: &Vault,
     mk: &MetaKeys,
     names: &[String],
-    cwd: &Path,
+    what: &run::Request,
     confirm: bool,
 ) -> Result<(Vec<SecretBuf>, Auth)> {
+    let cwd = what.cwd.as_path();
     let env_key = std::env::var_os(unlock::ENV_IDENTITY).is_some()
         || (v.cfg.unlock == "passphrase" && std::env::var_os(unlock::ENV_PASSPHRASE).is_some());
     let read_all = |vk: &unlock::ValueKey| -> Result<Vec<SecretBuf>> {
@@ -430,7 +438,7 @@ pub fn values(
             .then(|| Client::connect(v))
             .flatten();
         if let Some(c) = live {
-            let r = c.request(&request_msg(names, cwd, false, false))?;
+            let r = c.request(&request_msg(names, what, false, false))?;
             if r["ok"] == true {
                 return Ok((parse_values(&r, names.len())?, Auth::Session));
             }
@@ -451,7 +459,7 @@ pub fn values(
         Client::connect(v)
     };
     if let Some(c) = client {
-        let mut conn = c.open(&request_msg(names, cwd, use_phone, at_mac))?;
+        let mut conn = c.open(&request_msg(names, what, use_phone, at_mac))?;
         let mut r = conn.read(Duration::from_secs(10))?;
         if let Some(id) = r["pending"].as_str() {
             r = wait_for_approval(&mut conn, id, &r, at_mac)?;
@@ -475,11 +483,25 @@ pub fn values(
     }
 
     // Approve here. This process then holds the value key for a moment.
+    let asked = util::unix_now();
     let vk = unlock::value_key(v, true)?;
     let out = read_all(&vk)?;
     sync_phone(v, mk, &vk.identity);
     let ttl = configured_ttl(v)?;
     let project = policy::find(cwd)?;
+    let dir = project.as_ref().map_or(cwd, |p| p.root.as_path());
+    let mut event = Event {
+        id: util::random_hex(16),
+        result: history::APPROVED.into(),
+        how: history::at_mac(&v.cfg.unlock),
+        items: need.clone(),
+        app: requester(Some(std::process::id())).0,
+        dir: Some(dir.display().to_string()),
+        program: history::program(&what.command),
+        asked,
+        at: util::unix_now(),
+        ..Default::default()
+    };
     let mut keep = Vec::new();
     for n in need {
         let m = v.read_meta(mk, &n)?.context("secret vanished")?;
@@ -487,7 +509,10 @@ pub fn values(
             keep.push(n);
         }
     }
-    if !ttl.is_zero() && !keep.is_empty() {
+    let window = if keep.is_empty() { 0 } else { ttl.as_secs() };
+    event.ttl = Some(window);
+    event.record(&v.home, "cli");
+    if window > 0 {
         match grant(v, mk, &vk.identity, &keep, Some(cwd), ttl) {
             Ok(()) => eprintln!(
                 "openvault: {} approved for {} (openvault lock to end early)",
@@ -502,6 +527,13 @@ pub fn values(
     Ok((out, vk.auth))
 }
 
+/// Ask the agent to free the phone's port, which it keeps for a while after a request.
+pub fn hang_up(v: &Vault) {
+    if let Some(c) = Client::connect(v) {
+        let _ = c.request(&json!({"op": "hang-up"}));
+    }
+}
+
 /// Could a human at this Mac be asked right now?
 fn can_prompt(v: &Vault) -> bool {
     if std::env::var_os("OPENVAULT_NO_PROMPT").is_some() {
@@ -513,12 +545,14 @@ fn can_prompt(v: &Vault) -> bool {
     }
 }
 
-fn request_msg(names: &[String], cwd: &Path, phone: bool, at_mac: bool) -> Value {
+fn request_msg(names: &[String], what: &run::Request, phone: bool, at_mac: bool) -> Value {
     let wait = std::env::var("OPENVAULT_PHONE_TIMEOUT")
         .ok()
         .and_then(|s| parse_duration(&s).ok())
         .unwrap_or(APPROVAL_TIMEOUT);
-    json!({"op": "request", "names": names, "cwd": cwd, "phone": phone, "at_mac": at_mac, "wait": wait.as_secs()})
+    json!({"op": "request", "names": names, "cwd": what.cwd, "phone": phone, "at_mac": at_mac,
+        "wait": wait.as_secs(), "reason": what.reason,
+        "command": phone::CommandLine::new(&what.command, &what.cwd, 0)})
 }
 
 /// The request is on the phone. Offer Touch ID here at the same time (whichever
@@ -647,7 +681,8 @@ impl Grant {
 type Keys = HashMap<String, SecretBuf>;
 
 enum Outcome {
-    Approved(Keys, By),
+    /// With the approved seconds; `None` if an earlier approval covers it.
+    Approved(Keys, By, Option<u64>),
     Denied(String),
 }
 
@@ -662,6 +697,12 @@ struct Pending {
     request: String,
     key: phone::RequestKey,
     outcome: Option<Outcome>,
+    /// What the history will say; the result is filled in at the end.
+    event: Event,
+    /// When to tell the owner, if nobody has answered by then.
+    ring_at: Instant,
+    /// Set once the phone was rung: tells that push what became of the request.
+    rung: Option<Sender<Event>>,
 }
 
 struct State {
@@ -759,7 +800,8 @@ impl State {
                 }
             }
         }
-        self.open_request(id)?.outcome = Some(Outcome::Approved(std::mem::take(&mut keys), by));
+        self.open_request(id)?.outcome =
+            Some(Outcome::Approved(std::mem::take(&mut keys), by, Some(ttl)));
         self.settle_covered();
         Ok(names)
     }
@@ -787,7 +829,7 @@ impl State {
             if let Some(f) = found.filter(|f| !f.is_empty()) {
                 let by = f[0].1.by;
                 let keys = f.iter().map(|(n, g)| (n.to_string(), copy(&g.key)));
-                done.push((i, Outcome::Approved(keys.collect(), by)));
+                done.push((i, Outcome::Approved(keys.collect(), by, None)));
             }
         }
         for (i, o) in done {
@@ -813,6 +855,8 @@ struct Agent {
     state: Mutex<State>,
     changed: Condvar,
     listening: AtomicBool,
+    /// Give up the phone's port as soon as nothing waits for it.
+    hang_up: AtomicBool,
     connections: AtomicUsize,
 }
 
@@ -831,7 +875,18 @@ impl Agent {
         let mut st = self.state();
         let names: Vec<String> = st.grants.drain(..).map(|g| g.name).collect();
         let open = st.pending.drain(..).filter(|p| p.outcome.is_none());
-        let open: Vec<String> = open.flat_map(|p| p.items).map(|i| i.0).collect();
+        let open: Vec<Pending> = open.collect();
+        for p in &open {
+            let mut e = p.event.clone();
+            e.result = history::CANCELLED.into();
+            e.at = util::unix_now();
+            e.record(&self.v.home, "session");
+        }
+        let open: Vec<String> = open
+            .into_iter()
+            .flat_map(|p| p.items)
+            .map(|i| i.0)
+            .collect();
         if !names.is_empty() {
             self.audit("grants-end", &names, true, why.into());
         }
@@ -895,6 +950,7 @@ pub fn serve_agent() -> Result<()> {
         state: Mutex::new(State::new()),
         changed: Condvar::new(),
         listening: AtomicBool::new(false),
+        hang_up: AtomicBool::new(false),
         connections: AtomicUsize::new(0),
     });
     {
@@ -941,7 +997,72 @@ fn describe(pid: Option<u32>) -> String {
         chain.push(platform::process_name(p).unwrap_or_else(|| "?".into()));
         cur = platform::parent_of(p);
     }
-    phone::clean_label(&chain.join(" < "), 160)
+    if cur.is_some_and(|p| p > 1) {
+        chain.push("…".into());
+    }
+    phone::marked(&chain.join(" < "), 160)
+}
+
+/// Agents whose program name says little, by a part of their path.
+const AGENTS: &[(&str, &str)] = &[
+    ("claude", "Claude Code"),
+    ("claude.exe", "Claude Code"),
+    ("codex", "Codex"),
+    ("cursor-agent", "Cursor"),
+    ("gemini", "Gemini CLI"),
+    ("opencode", "opencode"),
+    ("aider", "aider"),
+];
+
+/// Who asked, for a person to read: the nearest known agent, else the app, else the
+/// nearest program that is not a shell; and the app all of it runs in. It comes from
+/// the paths of the running programs, which a program of the same user can choose.
+fn requester(pid: Option<u32>) -> (Option<String>, Option<String>) {
+    let mut paths = vec![];
+    let mut cur = pid;
+    while let Some(p) = cur.filter(|p| *p > 1 && paths.len() < 24) {
+        if let Some(path) = platform::program_path(p) {
+            paths.push(path);
+        }
+        cur = platform::parent_of(p);
+    }
+    let (who, host) = name_requester(&paths);
+    let clean = |s: String| phone::marked(&s, 60);
+    (who.map(clean), host.map(clean))
+}
+
+fn name_requester(paths: &[PathBuf]) -> (Option<String>, Option<String>) {
+    let file = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string());
+    let agent = paths.iter().find_map(|p| {
+        // Claude Code installs as `…/claude/versions/2.1.0`.
+        let name = if p.parent().is_some_and(|d| d.ends_with("claude/versions")) {
+            "claude".into()
+        } else {
+            file(p)?
+        };
+        let known = AGENTS.iter().find(|(n, _)| *n == name);
+        known.map(|(_, label)| label.to_string())
+    });
+    let app = paths.iter().rev().find_map(|p| {
+        p.ancestors()
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+            .find_map(|d| {
+                let n = file(d)?;
+                n.strip_suffix(".app").map(String::from)
+            })
+    });
+    let other = paths.iter().filter_map(|p| file(p)).find(|n| {
+        let shell = matches!(
+            n.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "fish" | "login"
+        );
+        !shell && n != "openvault" && n != "ov"
+    });
+    let who = agent.or_else(|| app.clone()).or(other);
+    let host = app.filter(|a| Some(a) != who.as_ref());
+    (who, host)
 }
 
 fn send(mut stream: &UnixStream, resp: &Value) -> bool {
@@ -995,6 +1116,16 @@ fn handle(a: &Arc<Agent>, stream: &UnixStream, pid: Option<u32>) {
             a.audit("lock", &[], true, format!("by {who}"));
             send(stream, &json!({"ok": true}));
             a.shutdown("locked");
+        }
+        // `openvault phone push` needs the port.
+        Some("hang-up") => {
+            a.hang_up.store(true, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(2);
+            while a.listening.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            a.hang_up.store(false, Ordering::SeqCst);
+            send(stream, &json!({"ok": true}));
         }
         Some("request") => {
             let names: Vec<String> = req["names"]
@@ -1219,9 +1350,10 @@ fn request(
             &json!({"pending": id, "need": want, "wait": left.as_secs()}),
         );
         listen_for_phone(a);
-        let (keys, b) = wait_for_outcome(a, stream, &id, deadline).inspect_err(|e| {
-            let refs: Vec<String> = need.iter().map(|(m, _)| m.name.clone()).collect();
-            a.audit("deny", &refs, false, format!("for {who}: {e:#}"));
+        let (ended, event) = wait_for_outcome(a, stream, &id, deadline)?;
+        event.record(&a.v.home, "session");
+        let (keys, b) = ended.inspect_err(|e| {
+            a.audit("deny", &event.items, false, format!("for {who}: {e:#}"));
         })?;
         by = Some(b.label());
         have.extend(keys);
@@ -1261,6 +1393,7 @@ fn new_request(
             name: m.name.clone(),
             confirm: w.confirm,
             once: *confirm,
+            note: m.description.as_ref().map(|d| phone::marked(d, 80)),
             enc: w.enc,
             ct: w.ct,
         });
@@ -1284,7 +1417,27 @@ fn new_request(
     );
     let (key, eph) = phone::request_key();
     let now = util::unix_now();
-    let r = phone::Request {
+    let cwd = Path::new(req["cwd"].as_str().unwrap_or_default());
+    for p in [Some(cwd), project.as_deref()].into_iter().flatten() {
+        if p.as_os_str().len() > phone::MAX_PATH {
+            bail!(
+                "the path of this folder is too long to show on the phone; approve it at the Mac"
+            );
+        }
+    }
+    // Checked and cut here again: the message comes from any program of this user.
+    let command = serde_json::from_value::<phone::CommandLine>(req["command"].clone())
+        .ok()
+        .map(|c| phone::CommandLine::new(&c.argv, cwd, c.cut))
+        .filter(|c| !c.argv.is_empty());
+    let reason = req["reason"]
+        .as_str()
+        .map(|s| phone::marked(s.trim(), 200))
+        .filter(|s| !s.is_empty());
+    let (app, host) = requester(pid);
+    let program = command.as_ref().and_then(|c| history::program(&c.argv));
+    let dir = project.as_deref().unwrap_or(cwd);
+    let mut r = phone::Request {
         v: 1,
         id: util::random_hex(16),
         vault: a.v.cfg.id.clone(),
@@ -1294,20 +1447,40 @@ fn new_request(
         max_ttl,
         project: project
             .as_ref()
-            .map(|p| phone::clean_label(&p.display().to_string(), 200)),
+            .map(|p| phone::marked(&p.display().to_string(), usize::MAX)),
         process: describe(pid),
+        app: app.clone(),
+        host,
+        command,
+        reason,
         created: now,
         expires: now + wait.as_secs(),
     };
+    let text = r.text()?;
     Ok(Pending {
         id: r.id.clone(),
         items: need.iter().map(|(m, c)| (m.name.clone(), *c)).collect(),
         scope: Scope::Project(project.clone()),
         deadline: Instant::now() + wait,
         max_ttl,
-        request: serde_json::to_string(&r)?,
+        request: text,
         key,
         outcome: None,
+        event: Event {
+            id: r.id.clone(),
+            items: need.iter().map(|(m, _)| m.name.clone()).collect(),
+            app,
+            dir: Some(dir.display().to_string()),
+            program,
+            asked: now,
+            ..Default::default()
+        },
+        ring_at: if req["at_mac"] == true {
+            Instant::now() + RING_AFTER
+        } else {
+            Instant::now()
+        },
+        rung: None,
     })
 }
 
@@ -1320,13 +1493,14 @@ fn hung_up(mut s: &UnixStream) -> bool {
     gone
 }
 
-/// Fails closed: denial, timeout and a vanished requester are all errors.
+/// The answer and what the history says about it. Fails closed: denial, timeout and a
+/// vanished requester are all errors.
 fn wait_for_outcome(
     a: &Agent,
     stream: &UnixStream,
     id: &str,
     deadline: Instant,
-) -> Result<(Keys, By)> {
+) -> Result<(Result<(Keys, By)>, Event)> {
     let mut st = a.state();
     loop {
         let i = st
@@ -1337,9 +1511,9 @@ fn wait_for_outcome(
         let failed = if st.pending[i].outcome.is_some() {
             None
         } else if Instant::now() >= deadline {
-            Some("nobody approved it in time")
+            Some((history::EXPIRED, "nobody approved it in time"))
         } else if hung_up(stream) {
-            Some("the requester went away")
+            Some((history::CANCELLED, "the requester went away"))
         } else {
             st = a
                 .changed
@@ -1350,17 +1524,45 @@ fn wait_for_outcome(
         };
         let p = st.pending.swap_remove(i);
         st.active = Instant::now();
-        return match (p.outcome, failed) {
-            (Some(Outcome::Approved(k, by)), _) => Ok((k, by)),
-            (Some(Outcome::Denied(why)), _) => bail!(why),
-            (None, why) => bail!(why.unwrap_or("not approved")),
+        drop(st);
+        let mut e = p.event;
+        e.at = util::unix_now();
+        let device = || phone::load(&a.v).ok().flatten().map(|r| r.device);
+        let (answer, on_phone) = match (p.outcome, failed) {
+            (Some(Outcome::Approved(k, by, ttl)), _) => {
+                e.result = history::APPROVED.into();
+                e.ttl = ttl;
+                e.how = match (ttl, by) {
+                    (None, _) => Some("earlier".into()),
+                    (_, By::Mac) => history::at_mac(&a.v.cfg.unlock),
+                    (_, By::Phone) => Some("iphone".into()),
+                };
+                (Ok((k, by)), ttl.is_some() && by == By::Phone)
+            }
+            (Some(Outcome::Denied(why)), _) => {
+                e.result = history::DENIED.into();
+                e.how = Some("iphone".into());
+                (Err(anyhow!(why)), true)
+            }
+            (None, why) => {
+                let (result, why) = why.unwrap_or((history::CANCELLED, "not approved"));
+                e.result = result.into();
+                (Err(anyhow!(why)), false)
+            }
         };
+        if on_phone {
+            e.device = device();
+        } else if let Some(push) = &p.rung {
+            let _ = push.send(e.clone());
+        }
+        return Ok((answer, e));
     }
 }
 
 // ------------------------------------------------------------- phone side
 
-/// Listen on the tailnet address, but only while something waits for the phone.
+/// Listen on the tailnet address, but only while something waits for the phone, and a
+/// little longer so that the phone can learn how it ended.
 fn listen_for_phone(a: &Arc<Agent>) {
     if a.listening.swap(true, Ordering::SeqCst) {
         return;
@@ -1368,7 +1570,6 @@ fn listen_for_phone(a: &Arc<Agent>) {
     let a = Arc::clone(a);
     std::thread::spawn(move || {
         let waiting = || !a.state().pending.is_empty();
-        let notified = Mutex::new(std::collections::HashSet::new());
         while waiting() {
             // Unpaired meanwhile, or the address is not up (yet): try again.
             let listener = phone::load(&a.v)
@@ -1379,16 +1580,15 @@ fn listen_for_phone(a: &Arc<Agent>) {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             };
-            // Linger a moment so the phone hears back about its last answer.
             let last = Mutex::new(Instant::now());
             let stop = || {
                 let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
                 if waiting() {
                     *last = Instant::now();
-                    let mut seen = notified.lock().unwrap_or_else(|e| e.into_inner());
-                    notify(&a, &rec, &mut seen);
+                    notify(&a, &rec);
+                    return false;
                 }
-                last.elapsed() > Duration::from_secs(2)
+                last.elapsed() > LINGER || a.hang_up.load(Ordering::SeqCst)
             };
             let on_msg = |m| from_phone(&a, &rec, &m);
             let _ = phone::serve(&l, &rec.pair_key, &a.v.cfg.id, &stop, &on_msg);
@@ -1403,23 +1603,36 @@ fn listen_for_phone(a: &Arc<Agent>) {
 
 /// Tell the owner that something new is waiting: a push to the phone and/or their
 /// own command. Neither can answer the request, and nobody waits for them.
-fn notify(a: &Arc<Agent>, rec: &phone::Record, seen: &mut std::collections::HashSet<String>) {
-    let mut fresh = None;
-    for p in a.state().pending.iter().filter(|p| p.outcome.is_none()) {
-        if seen.insert(p.id.clone()) {
-            fresh = Some((p.id.clone(), p.deadline));
+fn notify(a: &Arc<Agent>, rec: &phone::Record) {
+    let now = Instant::now();
+    let mut any = false;
+    for p in a.state().pending.iter_mut() {
+        if p.outcome.is_some() || p.rung.is_some() || now < p.ring_at {
+            continue;
         }
+        any = true;
+        let (tx, ended) = channel::<Event>();
+        p.rung = Some(tx);
+        let (agent, rec, id) = (Arc::clone(a), rec.clone(), p.id.clone());
+        let until = util::unix_now() + p.deadline.saturating_duration_since(now).as_secs();
+        std::thread::spawn(move || {
+            let tag = phone::push_tag(&rec.pair_key);
+            let log = |r: Result<()>| {
+                if let Err(e) = r {
+                    agent.audit("push", &[], false, format!("{e:#}"));
+                }
+            };
+            log(apns::wake(&agent.v, &rec.sign_pk, &tag, &id, until));
+            // Nothing comes if the phone itself answered: the app is open there.
+            if let Ok(e) = ended.recv() {
+                log(phone::seal_outcome(&rec.pair_key, &e)
+                    .and_then(|o| apns::settle(&agent.v, &rec.sign_pk, &tag, &id, &o)));
+            }
+        });
     }
-    let Some((id, deadline)) = fresh else { return };
-    let (agent, phone) = (Arc::clone(a), rec.sign_pk.clone());
-    let tag = phone::push_tag(&rec.pair_key);
-    std::thread::spawn(move || {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let until = util::unix_now() + left.as_secs();
-        if let Err(e) = apns::wake(&agent.v, &phone, &tag, &id, until) {
-            agent.audit("push", &[], false, format!("{e:#}"));
-        }
-    });
+    if !any {
+        return;
+    }
     let Some(cmd) = &rec.notify else { return };
     if let Ok(mut c) = Command::new("/bin/sh")
         .args(["-c", cmd])
@@ -1449,7 +1662,13 @@ fn from_phone(a: &Agent, rec: &phone::Record, m: &Value) -> Value {
                 .iter()
                 .filter(|p| p.outcome.is_none() && Instant::now() < p.deadline);
             let requests = open.map(|p| &p.request).collect::<Vec<_>>();
-            json!({"ok": true, "requests": requests, "name": phone::computer_name()})
+            let mut r = json!({"ok": true, "requests": requests, "name": phone::computer_name()});
+            drop(st);
+            // Only the app that knows about the history asks for it.
+            if let Some(t) = m["since"].as_u64() {
+                r["events"] = json!(history::since(&a.v.home, t));
+            }
+            r
         }
         Some("deny") => {
             let mut st = a.state();
@@ -1596,6 +1815,9 @@ mod tests {
             request: String::new(),
             key: phone::request_key().0,
             outcome: None,
+            event: Event::default(),
+            ring_at: Instant::now(),
+            rung: None,
         });
         st
     }
@@ -1605,6 +1827,33 @@ mod tests {
             .iter()
             .map(|n| (n.to_string(), SecretBuf::new(vec![1; 16])))
             .collect()
+    }
+
+    #[test]
+    fn the_requester_has_a_name_a_person_knows() {
+        let name = |p: &[&str]| {
+            let p: Vec<PathBuf> = p.iter().map(PathBuf::from).collect();
+            let (who, host) = name_requester(&p);
+            (who.unwrap_or_default(), host.unwrap_or_default())
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let term = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal";
+        let ov = "/opt/homebrew/bin/openvault";
+        for claude in [
+            "/Users/x/.local/share/claude/versions/2.1.0",
+            "/opt/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+        ] {
+            assert_eq!(
+                name(&[ov, "/bin/zsh", claude, "/bin/zsh", term]),
+                pair("Claude Code", "Terminal")
+            );
+        }
+        assert_eq!(name(&[ov, "/bin/zsh", term]), pair("Terminal", ""));
+        // The app, not the helper app inside it.
+        let helper = "/Applications/A.app/Contents/Frameworks/A Helper.app/Contents/MacOS/A Helper";
+        assert_eq!(name(&[ov, "/bin/sh", helper]), pair("A", ""));
+        assert_eq!(name(&[ov, "/bin/bash", "/usr/bin/make"]), pair("make", ""));
+        assert_eq!(name(&[ov, "/bin/bash"]), pair("", ""));
     }
 
     #[test]

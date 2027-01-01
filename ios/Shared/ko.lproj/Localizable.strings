@@ -1,0 +1,185 @@
+/* Approval */
+"Allow this key?" = "이 키를 쓰게 할까요?";
+"Allow these keys?" = "이 키들을 쓰게 할까요?";
+"Who asks" = "요청한 앱";
+"in %@" = "%@에서 실행 중";
+"Key" = "키";
+"%@, verified by this iPhone" = "%@, 이 iPhone이 확인함";
+"Asks every time" = "쓸 때마다 승인 필요";
+"For which command" = "실행할 명령";
+"in the folder %@" = "%@ 폴더";
+"Command not known" = "명령을 알 수 없음";
+"Update openvault on this Mac to see it." = "이 Mac의 openvault를 업데이트하면 보입니다.";
+"%lld characters not shown here" = "%lld자 생략됨";
+"Contains invisible characters" = "보이지 않는 문자가 있음";
+"Right-to-left letters, in the order typed" = "오른쪽에서 왼쪽으로 쓰는 문자를 입력 순서대로 표시함";
+"For how long" = "허용 시간";
+"Only this once" = "이번 한 번만";
+"1 hour" = "1시간 동안";
+"%lld hours" = "%lld시간 동안";
+"%lld minutes" = "%lld분 동안";
+"%lld seconds" = "%lld초 동안";
+"For this command alone" = "이 명령에만";
+"For every program in the project" = "이 프로젝트의 모든 프로그램";
+"For every program in this project folder" = "위 프로젝트 폴더의 모든 프로그램";
+"For every program outside of projects" = "프로젝트 밖의 모든 프로그램";
+"“%@”" = "“%@”";
+"What the requester says. Not checked." = "요청한 쪽의 설명 · 확인되지 않음";
+"Verified by this iPhone. The rest is what the Mac reports." = "이 iPhone이 확인함. 나머지는 Mac이 알린 내용";
+"Verified by this iPhone" = "이 iPhone이 확인함";
+"Details" = "자세히";
+"Approve with Face ID" = "Face ID로 승인";
+"Read the whole request first" = "전체 내용 먼저 보기";
+"Deny" = "거부";
+"Next" = "다음";
+"Request %lld of %lld" = "요청 %1$lld / %2$lld";
+"Expired" = "만료됨";
+"Time left: %lld seconds" = "남은 시간 %lld초";
+"Approve %@ on %@. %@." = "%2$@: %1$@ 승인 · %3$@";
+
+/* Details */
+"Whole command" = "전체 명령";
+"The Mac left out %lld characters. Deny if you do not know them." = "Mac이 %lld자를 생략했습니다. 모르는 내용이면 거부하세요.";
+"The Mac cannot get another key with this approval. No value leaves the Mac." = "이 승인으로 다른 키는 쓸 수 없습니다. 키 값은 Mac 밖으로 나가지 않습니다.";
+"Folder" = "폴더";
+"Project" = "프로젝트";
+"None" = "없음";
+"Programs, newest first" = "프로그램, 최근 순";
+"Reported by %@" = "%@ · Mac이 알린 내용";
+"A time window goes on when the Mac’s screen locks. “openvault lock” on the Mac ends it." = "허용 시간은 Mac 화면이 잠겨도 이어집니다. Mac에서 ‘openvault lock’을 실행하면 끝납니다.";
+"Done" = "완료";
+
+/* How a request ended */
+"You approved this" = "승인했습니다";
+"You denied this" = "거부했습니다";
+"Approved on an iPhone" = "iPhone에서 승인됨";
+"Denied on an iPhone" = "iPhone에서 거부됨";
+"Covered by an earlier approval" = "앞선 승인으로 이미 허용됨";
+"Already approved on the Mac" = "Mac에서 이미 승인됨";
+"Expired without an answer" = "응답이 없어 만료됨";
+"The request was cancelled" = "요청이 취소됨";
+"No longer waiting" = "이미 끝난 요청";
+"%@. Nothing to do." = "%@ · 할 일 없음";
+"%@. This is another request." = "%@ · 아래는 다른 요청입니다.";
+"Nothing more to do." = "더 할 일이 없습니다.";
+"Your denial came too late. To end the approval, run “openvault lock” on the Mac." = "거부하기 전에 이미 승인되었습니다. 승인을 끝내려면 Mac에서 ‘openvault lock’을 실행하세요.";
+"No key was handed out." = "키는 전달되지 않았습니다.";
+"%@ did not say how it ended." = "%@에서 결과를 받지 못했습니다.";
+
+/* History */
+"History" = "기록";
+"Recent" = "최근";
+"Today" = "오늘";
+"Yesterday" = "어제";
+"All keys" = "모든 키";
+"Passphrase" = "암호";
+"Touch ID" = "Touch ID";
+"Face ID" = "Face ID";
+"Already allowed" = "이미 허용됨";
+"Denied" = "거부됨";
+"Cancelled" = "취소됨";
+"Approved" = "승인됨";
+"No history yet" = "아직 기록이 없습니다";
+"Every approval, denial and expired request will be listed here." = "승인, 거부, 만료된 요청이 모두 여기에 남습니다.";
+"%@: as of %@" = "%1$@ · %2$@ 기준";
+"%@: not heard from yet" = "%@ · 아직 연결되지 않음";
+"%@: only answers from this iPhone. Update openvault there for the rest." = "%@ · 이 iPhone의 응답만 표시. 그 Mac의 openvault를 업데이트하세요.";
+"Kept for 90 days on this iPhone. Never contains a key’s value." = "이 iPhone에 90일간 보관합니다. 키 값은 담지 않습니다.";
+"Arguments of the command are not kept, because they can contain a secret." = "명령의 세부 인자는 비밀이 섞일 수 있어 저장하지 않습니다.";
+"Clear" = "지우기";
+"Clear the history on this iPhone?" = "이 iPhone의 기록을 지울까요?";
+"The record on each Mac stays." = "각 Mac에 있는 기록은 그대로 남습니다.";
+"Removed Mac" = "삭제한 Mac";
+
+/* Home, loading, offline */
+"OpenVault" = "OpenVault";
+"Nothing to approve" = "승인할 요청이 없습니다";
+"Requests appear here while this app is open. Tailscale must be on." = "앱이 열려 있으면 요청이 여기에 나타납니다. Tailscale이 켜져 있어야 합니다.";
+"Asking %@…" = "%@ 확인 중…";
+"%@ cannot be reached" = "%@에 연결할 수 없음";
+"Nothing was approved from this iPhone. The request may be over already, or Tailscale is off. Still trying." = "이 iPhone에서 승인한 것은 없습니다. 요청이 이미 끝났거나 Tailscale이 꺼져 있을 수 있습니다. 계속 확인합니다.";
+"Close" = "닫기";
+"Your Mac" = "Mac";
+"Mac" = "Mac";
+"Invalid request" = "잘못된 요청";
+"%@ sent a request that is not valid. It cannot be approved." = "%@에서 잘못된 요청이 왔습니다. 승인할 수 없습니다.";
+"Not approved" = "승인되지 않음";
+"Not approved on %@." = "%@ · 승인되지 않음.";
+"%@ did not confirm the answer." = "%@에서 응답을 확인하지 못했습니다.";
+"%@ did not accept the answer." = "%@에서 응답을 받아들이지 않았습니다.";
+"The Mac cannot be reached. Is Tailscale on?" = "Mac에 연결할 수 없습니다. Tailscale이 켜져 있나요?";
+
+/* Notifications */
+"Waiting for your approval." = "승인을 기다립니다.";
+"Notifications from your Mac work." = "Mac 알림이 잘 작동합니다.";
+
+/* Macs */
+"Macs" = "Mac 목록";
+"Add a Mac" = "Mac 추가";
+"Name" = "이름";
+"Name of this Mac" = "이 Mac의 이름";
+"Mac at %@" = "Mac %@";
+"Rename" = "이름 변경";
+"Remove" = "삭제";
+"Remove %@?" = "%@ 삭제";
+"this Mac" = "이 Mac";
+"Save" = "저장";
+"Cancel" = "취소";
+"Has not answered yet" = "아직 응답 없음";
+"Also run “openvault phone remove” on that Mac." = "그 Mac에서도 ‘openvault phone remove’를 실행하세요.";
+"A new Mac counts once it answers, at its first request or “openvault phone push”. If Terminal said “not paired”, remove it here and pair again." = "새 Mac은 첫 요청이나 ‘openvault phone push’로 한 번 응답해야 연결됩니다. 터미널에 ‘not paired’가 나왔다면 여기서 삭제하고 다시 연결하세요.";
+"Privacy policy" = "개인정보 처리방침";
+
+/* Pairing */
+"Pair with your Mac" = "Mac과 연결";
+"Turn on Tailscale on both devices." = "두 기기에서 Tailscale을 켜세요.";
+"In Terminal on your Mac, run" = "Mac 터미널에서 실행하세요";
+"Scan the code it shows." = "표시된 코드를 스캔하세요.";
+"%lld" = "%lld";
+"OpenVault approves requests from the free openvault tool on your Mac." = "OpenVault는 Mac의 무료 도구 openvault가 보낸 요청을 승인합니다.";
+"Get openvault for Mac" = "Mac용 openvault 받기";
+"Pairing text" = "연결 텍스트";
+"{\"v\":1,…}" = "{\"v\":1,…}";
+"Pair" = "연결";
+"Scan instead" = "스캔하기";
+"Scan the code" = "코드 스캔";
+"Paste pairing text" = "연결 텍스트 붙여넣기";
+"Try the demo" = "데모 보기";
+"Compare with your Mac" = "Mac과 비교하세요";
+"Terminal must show the same code. Type yes there first." = "터미널에 같은 코드가 보여야 합니다. 먼저 터미널에 yes를 입력하세요.";
+"This replaces the pairing with %@, which has the same address. The old one stops working here at once, so finish pairing on the Mac." = "주소가 같은 기존 연결(%@)을 대신합니다. 기존 연결은 바로 끊기므로 Mac에서 연결을 마치세요.";
+"Terminal says it is paired" = "터미널에 연결됐다고 나옴";
+"Different — cancel" = "코드가 다름 · 취소";
+"Point the camera at the code on your Mac." = "Mac에 보이는 코드를 카메라로 비추세요.";
+"The camera is not available. Allow it in Settings, or paste the pairing text." = "카메라를 쓸 수 없습니다. 설정에서 허용하거나 연결 텍스트를 붙여넣으세요.";
+
+/* Errors */
+"Bad address." = "주소가 잘못되었습니다.";
+"Bad answer from the Mac." = "Mac의 응답이 잘못되었습니다.";
+"Bad pairing key." = "연결 키가 잘못되었습니다.";
+"Bad request key." = "요청 키가 잘못되었습니다.";
+"This is not an OpenVault pairing code." = "OpenVault 연결 코드가 아닙니다.";
+"The Mac sent an invalid request." = "Mac이 잘못된 요청을 보냈습니다.";
+"%@: the request does not match what it claims to be. Nothing was approved." = "%@: 요청 내용이 실제와 다릅니다. 아무것도 승인되지 않았습니다.";
+"That is longer than allowed." = "허용된 시간보다 깁니다.";
+"This request has expired." = "요청이 만료되었습니다.";
+"Not approved." = "승인되지 않았습니다.";
+"The Mac did not answer." = "Mac이 응답하지 않았습니다.";
+"The Mac did not answer in time." = "Mac이 제때 응답하지 않았습니다.";
+"The Mac refused." = "Mac이 거절했습니다.";
+"This device has no Secure Enclave." = "이 기기에는 Secure Enclave가 없습니다.";
+"Face ID is not set up." = "Face ID가 설정되어 있지 않습니다.";
+"Could not save the pairing (%d). The phone needs a passcode." = "연결을 저장하지 못했습니다(%d). iPhone에 암호가 있어야 합니다.";
+
+/* Demo */
+"Demo" = "데모";
+"Demo Mac" = "데모 Mac";
+"Demo with sample data. Nothing is sent or unlocked." = "예시 데이터입니다. 아무것도 보내거나 열지 않습니다.";
+"Publishes the website" = "웹사이트 배포";
+"Publish the new start page" = "새 첫 화면을 배포합니다";
+"Orders database" = "주문 데이터베이스";
+"Payments, live" = "실제 결제";
+"Try an approval. Nothing is unlocked." = "승인을 연습합니다. 아무것도 열리지 않습니다.";
+"Show the demo again" = "데모 다시 보기";
+"Exit the demo" = "데모 끝내기";
+"Exit" = "닫기";
