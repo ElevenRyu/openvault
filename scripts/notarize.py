@@ -7,6 +7,9 @@
 comes from the environment (`openvault run` puts it there) and reaches openssl
 through a pipe, so it is never written to disk or passed as an argument.
 
+Exit status 3: Apple has the file but has not answered in time. Whether it is
+notarized by now can be asked without any key: `codesign --check-notarization`.
+
 API: https://developer.apple.com/documentation/notaryapi
 """
 
@@ -127,7 +130,8 @@ def main():
     status, deadline = "In Progress", time.monotonic() + WAIT_SECONDS
     while status == "In Progress":
         if time.monotonic() > deadline:
-            sys.exit(f"notarize: Apple has not answered yet; submission {submission}")
+            print(f"notarize: no answer yet for submission {submission}", flush=True)
+            sys.exit(3)
         time.sleep(10)
         try:
             status = api("/" + submission)["data"]["attributes"]["status"]

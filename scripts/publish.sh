@@ -137,24 +137,34 @@ codesign --force --sign "$identity" --identifier "$identifier" \
   --options runtime --timestamp "$work/$asset"
 ditto -c -k "$work/$asset" "$work/$asset.zip"
 say "notarizing: approve the App Store Connect key with Touch ID or on the iPhone"
+late=0
 openvault run --clean-env \
   --only "ASC_KEY_P8=appstore-connect/key-$(tr '[:upper:]' '[:lower:]' <<<"$notary_key")" -- \
-  /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip"
+  /usr/bin/python3 -I "$here/notarize.py" "$notary_key" "$notary_issuer" "$work/$asset.zip" || late=$?
+[ "$late" = 0 ] || [ "$late" = 3 ] || die "not notarized"
 
 # The program's own check, the one `openvault update` makes on the other Macs. Apple
 # may need a moment before it hands out the ticket.
 check() {
   local said i
-  for i in 1 2 3 4 5 6 7 8; do
-    if said=$("$work/$asset" __verify-release ${rehearse:+--rehearsal} "$1"); then
+  for ((i = 0; i < ${2:-8}; i++)); do
+    if said=$("$work/$asset" __verify-release ${rehearse:+--rehearsal} "$1" 2>"$work/why"); then
       [ "$said" = "$commit (build ${tag##*-})" ] || die "the program says it is $said"
       return 0
     fi
     sleep 15
   done
+  cat "$work/why" >&2
   return 1
 }
-check "$work/$asset" || die "the signed program does not pass the check of \`openvault update\`"
+tries=8
+if [ "$late" = 3 ]; then
+  # Now and then Apple takes hours, above all for a team's first programs. This needs no
+  # key, so nobody has to approve anything again.
+  say "Apple is taking its time; looking every 15 seconds for a day"
+  tries=5760
+fi
+check "$work/$asset" "$tries" || die "the signed program does not pass the check of \`openvault update\`"
 mv "$work/$asset" "$bin"
 ln -s "$bin" "$work/$asset"
 (cd "$out" && shasum -a 256 "$asset" >SHA256SUMS)
