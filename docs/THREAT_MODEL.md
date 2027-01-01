@@ -368,7 +368,8 @@ with the hash of the whole request.
 | Substituting another phone | wraps are only made with the value key, for a phone record authenticated by it; at pairing the owner compares a 64-bit code | `pairing_needs_the_same_code_and_the_record_cannot_be_swapped` |
 | Stolen phone | keys need the enrolled face for each use, not the passcode, and are destroyed if Face ID is re-enrolled. Run `openvault phone remove` | (device property) |
 
-**Network.** The agent listens only while a request is waiting, only on the Mac's
+**Network.** The agent listens only while a request is waiting and for ten minutes after that
+(so the phone can ask how it ended; without the pairing key there is no answer), only on the Mac's
 Tailscale address (other than loopback nothing else is accepted, so never a LAN
 or public interface), and needs no `tailscale serve` or `funnel`. No third-party service is
 involved in an approval. The optional `--notify` command is told nothing about the request.
@@ -381,6 +382,7 @@ a push is displayed as a request or can approve one.
 | Question | Answer | Test |
 |---|---|---|
 | What does Apple see? | a fixed text, a random request id, a tag that stays the same for one pairing (a hash of its pairing key), when it expires, the app's bundle id, the phone's push address and the time; this Mac's public IP address; the version of `curl` (User-Agent); your key id and team id (in the token). No names, project, command or requester | `a_push_carries_only_the_request_id_and_a_valid_token` |
+| What does the second push add? | when a request ended other than by this phone: a fixed text and 252 characters that only the phone can open (result, means, duration, time; sealed with a key derived from the pairing key and bound to the request id). It replaces the first through `apns-collapse-id`. Apple learns when the request ended, not how | `approved_on_the_mac_first_then_the_push_is_opened`, `the_push_of_an_expired_request_is_replaced_too` |
 | Can a push hold up or weaken an approval? | no: it is sent on its own thread, with a time limit, after the request is already available to the phone. Failures only go to the audit log | `a_slow_or_refused_push_does_not_affect_the_approval` |
 | Who can change where pushes go? | the phone's address arrives with the app's messages, sealed with the pairing key, and is tied to the paired phone's signing key. Unpairing deletes it; one that Apple reports as gone is dropped | `the_push_address_follows_the_pairing` |
 
@@ -403,6 +405,24 @@ a push is displayed as a request or can approve one.
   notification; no approval is gained.
 * *One Mac sends:* the one where the request was made. Requests, the pairing and the key are
   all local to a Mac and never in the synced folder.
+
+**What the phone shows, and how sure it is.** Only the secrets' names, `confirm` and the
+duration are verified or enforced; they carry a seal. The app, the command, the folder and
+your description of a secret are what the Mac reports: the command from the requesting openvault
+process, the app from the paths of its parent processes. A same-user process can fake all
+of them. A `--reason` is the requester's own text and is shown in quotes as not checked.
+Invisible and direction-changing characters become visible marks. A command that does not fit
+says how much is missing, and must be opened in full before the approve button appears. The
+whole request text is hashed into the signature, new fields included. Approving for a
+time opens the secret to every program in that project, and the screen says so.
+
+**History.** One line of the audit log per request (`answer`): id, result, means, phone,
+duration, names, app, program name, folder, times. Arguments are left out, because a secret
+can be typed there. The phone gets these lines over the paired channel and keeps
+90 days in a file that iOS encrypts while it is locked. Like the log itself, they are
+the Mac's word: a same-user process can add false ones or truncate them. They approve nothing.
+Tests: `the_history_tells_how_every_request_ended_but_not_the_arguments`,
+`a_request_says_who_wants_what_and_marks_what_is_missing`.
 
 **Why an app and not a web page with a passkey.** A page would have to be served
 by the Mac, and an agent running as the same user could serve a changed one:

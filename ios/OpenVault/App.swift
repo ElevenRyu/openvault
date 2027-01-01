@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 import UserNotifications
 
@@ -28,7 +29,11 @@ struct OpenVaultApp: App {
         }
     }
 
-    private func share(_ e: Enrollment) { MacNames.set(e.title(among: macs), tag: e.pairing.tag) }
+    private func share(_ e: Enrollment) {
+        MacNames.set(
+            e.title(among: macs), pushKey: PushOutcome.key(pairing: e.pairing.key),
+            tag: e.pairing.tag)
+    }
 
     private func add(_ e: Enrollment) {
         if let i = macs.firstIndex(where: { $0.id == e.id }) {
@@ -75,6 +80,7 @@ struct OpenVaultApp: App {
 
     private func remove(_ e: Enrollment) {
         e.delete()
+        HistoryStore.shared.change { $0.remove(e.id) }
         MacNames.delete(tag: e.pairing.tag)
         macs.removeAll { $0.id == e.id }
         macs.forEach(share)
@@ -92,9 +98,10 @@ struct Waiting: Identifiable {
 }
 
 enum Notice: Equatable {
-    case approved, denied, invalid
-    /// The request of a tapped notification is not waiting any more.
-    case gone
+    case invalid
+    /// This request is over: answered here or elsewhere, expired or cancelled. What became
+    /// of it is looked up when it is shown, because the Mac may say so a moment later.
+    case over(request: String, mac: String)
     /// `request` is set while that request can still be answered.
     case failed(String, request: String?)
 }
@@ -115,13 +122,23 @@ struct RequestsView: View {
     /// Macs whose last answer had a request that is not valid.
     @State private var invalid: Set<String> = []
     @State private var managing = false
+    @State private var browsing = false
+    /// Macs that do not keep a history, and those that should be asked for it.
+    @State private var old: Set<String> = []
+    @State private var asked: Set<String> = []
+    /// Polls in a row that a Mac with an open request did not answer.
+    @State private var missed: [String: Int] = [:]
     /// Polls without an answer from the Mac since a notification was tapped.
     @State private var silent = 0
     private var push: Push { .shared }
+    private var history: HistoryStore { .shared }
 
     var body: some View {
         Group {
-            if push.opened != nil {
+            if let tap = push.opened, let mac = target, known(tap.request, mac) {
+                // The push itself said how it ended, or it is in the history already.
+                over(tap.request, mac.id)
+            } else if push.opened != nil {
                 // Never show another or an old request in place of the one that was tapped.
                 searching.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
             } else if let i = waiting.firstIndex(where: { $0.id == current }) {
@@ -130,6 +147,8 @@ struct RequestsView: View {
                     warning: warning(for: waiting[i].id), next: next, answer: answer
                 )
                 .id(waiting[i].id)
+            } else if case .over(let request, let mac) = notice {
+                over(request, mac)
             } else {
                 idle.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
             }
@@ -137,7 +156,17 @@ struct RequestsView: View {
         .navigationTitle("OpenVault")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Button("Macs", systemImage: "laptopcomputer") { managing = true }
+            ToolbarItem(placement: .topBarLeading) {
+                Button("History", systemImage: "clock.arrow.circlepath") { browsing = true }
+                    .accessibilityIdentifier("history")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Macs", systemImage: "laptopcomputer") { managing = true }
+            }
+        }
+        .sheet(isPresented: $browsing) {
+            HistoryView(
+                store: history, macs: macs.map { ($0.id, $0.title(among: macs)) }, old: old)
         }
         .sheet(isPresented: $managing) {
             MacsView(macs: macs, add: add, rename: rename, remove: remove)
@@ -152,14 +181,16 @@ struct RequestsView: View {
         .task(id: Poll(phase: phase, macs: macs.map { $0.id + $0.pairing.key })) {
             // An old result or request says nothing about now.
             if phase == .background {
-                if notice == .approved || notice == .denied || notice == .gone { notice = nil }
+                if case .over = notice { notice = nil }
                 waiting = []
                 invalid = []
+                asked = []
+                missed = [:]
                 // Not a fresh one: the app may be starting because of that tap.
                 if silent >= 3 { push.opened = nil }
             }
             if phase == .active {
-                UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+                await push.collect()
                 if push.address == nil { await push.registerIfAllowed() }
             }
             guard phase == .active else { return }
@@ -182,7 +213,7 @@ struct RequestsView: View {
     }
 
     private func name(_ id: String) -> String {
-        macs.first { $0.id == id }?.title(among: macs) ?? "removed Mac"
+        macs.first { $0.id == id }?.title(among: macs) ?? String(localized: "Removed Mac")
     }
 
     /// The Mac of the tapped notification, if it says one.
@@ -192,40 +223,81 @@ struct RequestsView: View {
 
     @ViewBuilder private var idle: some View {
         switch notice {
-        case nil:
-            Status(
-                title: "Nothing to approve",
-                detail:
-                    "Requests from your \(macs.count == 1 ? "Mac" : "Macs") appear here while this app is open. Tailscale must be on."
-            ) { Mark().aspectRatio(1, contentMode: .fit) }
-        case .approved:
-            Status(title: "Approved", detail: nil) { symbol("checkmark.circle", .green) }
-        case .denied:
-            Status(title: "Denied", detail: nil) { symbol("xmark.circle", .red) }
+        case nil, .over:
+            VStack(spacing: 40) {
+                Spacer(minLength: 0)
+                Status(
+                    title: String(localized: "Nothing to approve"),
+                    detail: String(
+                        localized: "Requests appear here while this app is open. Tailscale must be on.")
+                ) { Mark().aspectRatio(1, contentMode: .fit) }
+                Spacer(minLength: 0)
+                recent
+            }
         case .invalid:
-            Status(title: "Invalid request", detail: invalidText) {
+            Status(title: String(localized: "Invalid request"), detail: invalidText) {
                 symbol("exclamationmark.circle", .orange)
             }
-        case .gone:
-            Status(title: "Not waiting any more", detail: Self.goneText) {
-                symbol("clock.badge.xmark", .secondary)
-            }
         case .failed(let text, _):
-            Status(title: "Not approved", detail: text) {
+            Status(title: String(localized: "Not approved"), detail: text) {
                 symbol("exclamationmark.circle", .orange)
             }
         }
     }
 
+    /// The last answers, so that "nothing to approve" also says why.
+    @ViewBuilder private var recent: some View {
+        let last = history.book.entries.prefix(3)
+        if !last.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Recent").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(last) { e in
+                    EventRow(event: e.event, mac: macs.count > 1 ? name(e.mac) : nil)
+                }
+            }
+            .panel()
+            .contentShape(.rect)
+            .onTapGesture { browsing = true }
+            .accessibilityAddTraits(.isButton)
+        }
+    }
+
+    private func known(_ request: String, _ mac: Enrollment) -> Bool {
+        !waiting.contains { $0.mac == mac.id && $0.request.id == request }
+            && (history.book.find(request, on: mac.id) != nil || outcome(request, mac.id) != nil)
+    }
+
+    private func outcome(_ request: String, _ mac: String) -> PushOutcome? {
+        macs.first { $0.id == mac }.flatMap {
+            PushOutcome.open(
+                push.outcomes[request], request: request,
+                key: PushOutcome.key(pairing: $0.pairing.key))
+        }
+    }
+
+    private func over(_ request: String, _ mac: String) -> some View {
+        HandledView(
+            event: history.book.find(request, on: mac), outcome: outcome(request, mac),
+            mac: name(mac)
+        ) {
+            if push.opened?.request == request { push.opened = nil }
+            notice = nil
+        }
+    }
+
     @ViewBuilder private var searching: some View {
+        let who = target.map { name($0.id) } ?? String(localized: "Your Mac")
         if silent < 3 {
-            ProgressView("Asking \(target.map { name($0.id) } ?? "your Mac")…")
+            ProgressView("Asking \(who)…")
         } else {
-            Status(
-                title: "\(target.map { name($0.id) } ?? "Your Mac") does not answer",
-                detail:
-                    "The request was probably answered or has expired. If not, check that Tailscale is on. Still trying."
-            ) { symbol("clock.badge.questionmark", .secondary) }
+            VStack(spacing: 32) {
+                Status(
+                    title: String(localized: "\(who) cannot be reached"),
+                    detail: String(
+                        localized: "Nothing was approved from this iPhone. The request may be over already, or Tailscale is off. Still trying.")
+                ) { symbol("wifi.slash", .secondary) }
+                Button("Close") { push.opened = nil }.buttonStyle(SecondaryButton())
+            }
         }
     }
 
@@ -235,16 +307,20 @@ struct RequestsView: View {
 
     private var invalidText: String {
         let who = invalid.map(name).sorted().joined(separator: ", ")
-        return "\(who.isEmpty ? "Your Mac" : who) sent a request that is not valid. It cannot be approved."
+        return String(
+            localized: "\(who.isEmpty ? String(localized: "Your Mac") : who) sent a request that is not valid. It cannot be approved.")
     }
-
-    private static let goneText = "This request was answered, cancelled or has expired."
 
     private func warning(for id: String) -> String? {
         if case .failed(let text, let request) = notice, request == id { return text }
         if !invalid.isEmpty { return invalidText }
         switch notice {
-        case .gone: return "The request you opened is not waiting any more. This is another one."
+        case .over(let request, let mac):
+            let event = history.book.find(request, on: mac)
+            if event?.mine == true { return nil }
+            let title = event?.title ?? outcome(request, mac)?.title
+            return String(
+                localized: "\(title ?? String(localized: "No longer waiting")). This is another request.")
         case .failed(let text, let request) where request == nil || request == id: return text
         default: return nil
         }
@@ -264,16 +340,37 @@ struct RequestsView: View {
     private func refresh(_ mac: Enrollment) async {
         // A tag for a Mac that was removed from this phone.
         if let tag = push.opened?.mac, !macs.contains(where: { $0.pairing.tag == tag }) {
-            notice = .gone
+            notice = .over(request: push.opened?.request ?? "", mac: "")
             push.opened = nil
         }
-        // The Mac only listens while something is waiting, so no answer means nothing to do.
+        // The Mac only listens while something is waiting and for a while after that, so no
+        // answer means that there is nothing to do.
         var ask: [String: Any] = ["op": "pending"]
         ask["push"] = push.address
         let opened = push.opened
+        if wantsHistory(mac) {
+            ask["since"] = history.book.since(mac.id, now: HistoryStore.now)
+        }
         let r = try? await Transport.call(ask, mac.pairing)
         // The app was suspended meanwhile: this answer may be old.
         if Task.isCancelled { return }
+        let mine = waiting.filter { $0.mac == mac.id }
+        if r == nil, !mine.isEmpty, missed[mac.id, default: 0] < 2 {
+            // One lost answer does not take the request off the screen.
+            missed[mac.id, default: 0] += 1
+            return
+        }
+        missed[mac.id] = 0
+        if let r, ask["since"] != nil {
+            let now = HistoryStore.now
+            if let events = HistoryEvent.parse(r, now: now) {
+                history.change { $0.merge(events, from: mac.id, now: now) }
+                old.remove(mac.id)
+            } else {
+                old.insert(mac.id)
+            }
+            asked.insert(mac.id)
+        }
         let texts = r?["requests"] as? [String] ?? []
         let valid = texts.compactMap { t in
             (try? ApprovalRequest.parse(t, for: mac.pairing)).map {
@@ -286,7 +383,17 @@ struct RequestsView: View {
             w.mac == mac.id ? fresh.first { $0.id == w.id } : w
         }
         list += fresh.filter { !before.contains($0.id) }
+        let shown = current
         show(list)
+        if let gone = mine.first(where: { $0.id == shown }), !list.contains(where: { $0.id == shown }),
+            !answered.contains(gone.id)
+        {
+            // It was on screen and somebody or something else ended it: say so.
+            notice = .over(request: gone.request.id, mac: mac.id)
+        }
+        // How those ended, and what else happened.
+        if mine.count != fresh.count { asked.remove(mac.id) }
+        if fresh.contains(where: { !before.contains($0.id) }) { browsing = false }
         if valid.count < texts.count {
             invalid.insert(mac.id)
             if waiting.isEmpty { notice = .invalid }
@@ -295,7 +402,7 @@ struct RequestsView: View {
             switch notice {
             case .invalid:
                 if !waiting.isEmpty { notice = nil }
-            case .failed, .gone:
+            case .failed, .over:
                 // Keep the reason readable until there is something new to decide.
                 if waiting.contains(where: { !before.contains($0.id) }) { notice = nil }
             default: if !waiting.isEmpty { notice = nil }
@@ -307,13 +414,22 @@ struct RequestsView: View {
                 current = w.id
                 push.opened = nil
             } else if r != nil {
-                if notice != .invalid { notice = .gone }
+                if notice != .invalid { notice = .over(request: tap.request, mac: mac.id) }
                 push.opened = nil
             }
         }
         // Only a Mac that saved the pairing can answer under it.
         if r != nil { answeredBy(mac, r?["name"] as? String) }
         if r?["push"] as? Bool == true, push.address == nil { await push.enable() }
+    }
+
+    /// Once after the app was opened and after every change, and until the Mac has said
+    /// how the request on screen ended. Not with every poll.
+    private func wantsHistory(_ mac: Enrollment) -> Bool {
+        if !asked.contains(mac.id) { return true }
+        if old.contains(mac.id) { return false }
+        guard case .over(let request, mac.id) = notice else { return false }
+        return history.book.find(request, on: mac.id) == nil
     }
 
     private func answer(_ w: Waiting, _ ttl: UInt32?) async {
@@ -324,7 +440,8 @@ struct RequestsView: View {
                 let names = w.request.items.map(\.name).joined(separator: ", ")
                 msg = try await mac.approve(
                     w.request, text: w.text, ttl: ttl,
-                    reason: "Approve \(names) on \(name(mac.id)) — \(windowText(ttl))")
+                    reason: String(
+                        localized: "Approve \(names) on \(name(mac.id)). \(windowText(UInt64(ttl)))."))
             } else {
                 msg = ["op": "deny", "id": w.request.id]
             }
@@ -332,194 +449,37 @@ struct RequestsView: View {
             answered.insert(w.id)
             show(waiting.filter { $0.id != w.id })
             if r["ok"] as? Bool == true {
-                notice = ttl == nil ? .denied : .approved
+                let now = HistoryStore.now
+                let event = HistoryEvent(
+                    id: w.request.id, result: ttl == nil ? "denied" : "approved", how: "iphone",
+                    ttl: ttl.map(UInt64.init), items: w.request.items.map(\.name),
+                    app: w.request.app, dir: w.request.project ?? w.request.command?.dir,
+                    program: w.request.command?.argv.first.map {
+                        String(($0.split(separator: "/").last ?? "").prefix(40))
+                    },
+                    asked: now, at: now)
+                history.change { $0.answered(event, to: mac.id, now: now) }
+                asked.remove(mac.id)
+                notice = .over(request: w.request.id, mac: mac.id)
             } else {
-                let why = r["error"] as? String ?? "unknown error"
-                notice = .failed("\(name(mac.id)) refused: \(why)", request: nil)
+                // The Mac's own words are English: on a line of their own.
+                let why = (r["error"] as? String).map { "\n" + Shown.visible($0) } ?? ""
+                notice = .failed(
+                    String(localized: "\(name(mac.id)) did not accept the answer.") + why,
+                    request: nil)
             }
         } catch {
-            let what = ttl == nil ? "Not denied" : "Not approved"
-            notice = .failed(
-                "\(what) on \(name(mac.id)): \(error.localizedDescription)", request: w.id)
-        }
-    }
-}
-
-func windowText(_ s: UInt32) -> String {
-    switch s {
-    case 0: return "this use only"
-    case let s where s % 3600 == 0: return s == 3600 ? "1 hour" : "\(s / 3600) hours"
-    case let s where s % 60 == 0: return "\(s / 60) minutes"
-    default: return "\(s) seconds"
-    }
-}
-
-struct RequestView: View {
-    let waiting: Waiting
-    let mac: String
-    let position: (Int, Int)
-    let warning: String?
-    let next: () -> Void
-    let answer: (Waiting, UInt32?) async -> Void
-    @Environment(\.dynamicTypeSize) private var textSize
-    @State private var ttl: UInt32
-    @State private var busy = false
-    /// Off for a moment, so a tap meant for the previous request does not count here.
-    @State private var armed = false
-
-    init(
-        waiting: Waiting, mac: String, position: (Int, Int), warning: String?,
-        next: @escaping () -> Void,
-        answer: @escaping (Waiting, UInt32?) async -> Void
-    ) {
-        self.waiting = waiting
-        self.mac = mac
-        self.position = position
-        self.warning = warning
-        self.next = next
-        self.answer = answer
-        _ttl = State(initialValue: waiting.request.defaultTtl)
-    }
-
-    private var choices: [UInt32] {
-        let r = waiting.request
-        return Set([0, 900, 3600, 4 * 3600, 8 * 3600, r.defaultTtl]).filter { $0 <= r.maxTtl }
-            .sorted()
-    }
-
-    var body: some View {
-        let r = waiting.request
-        Page {
-            VStack(alignment: .leading, spacing: 24) {
-                if position.1 > 1 {
-                    HStack {
-                        Text("Request \(position.0) of \(position.1)").foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Next", action: next).fontWeight(.medium).disabled(busy)
-                    }
-                    .font(.subheadline)
-                }
-                if let warning {
-                    Label(warning, systemImage: "exclamationmark.circle")
-                        .font(.subheadline).foregroundStyle(.orange)
-                        .accessibilityIdentifier("message")
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(mac, systemImage: "laptopcomputer")
-                        .font(.headline)
-                        .accessibilityIdentifier("mac")
-                    Text(
-                        r.items.count == 1
-                            ? "Use this secret?" : "Use these \(r.items.count) secrets?"
-                    )
-                    .font(.title.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                }
-                items
-                VStack(alignment: .leading, spacing: 16) {
-                    fact("Project", r.project ?? "none")
-                    fact("Process", r.process)
-                }
-                Text(
-                    "Names are verified by this phone. Project and process are what the Mac reports. Values stay on the Mac."
-                )
-                .font(.footnote).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } actions: {
-            allowFor
-            TimelineView(.periodic(from: .now, by: 1)) { t in
-                VStack(spacing: 12) {
-                    timeLeft(at: t.date)
-                    Button("Approve with Face ID", systemImage: "faceid") { act(ttl) }
-                        .buttonStyle(PrimaryButton())
-                        .accessibilityIdentifier("approve")
-                        .disabled(r.isExpired)
-                }
-            }
-            Button("Deny", role: .destructive) { act(nil) }
-                .buttonStyle(SecondaryButton())
-                .accessibilityIdentifier("deny")
-        }
-        .disabled(busy)
-        .allowsHitTesting(armed)
-        .task {
-            try? await Task.sleep(for: .milliseconds(500))
-            armed = true
+            let what =
+                ttl == nil
+                ? String(localized: "Not denied on \(name(mac.id)).")
+                : String(localized: "Not approved on \(name(mac.id)).")
+            notice = .failed(what + " " + Self.reason(error), request: w.id)
         }
     }
 
-    private var items: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(waiting.request.items, id: \.name) { i in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(i.name).font(.body.weight(.semibold).monospaced())
-                    if i.once || i.confirm {
-                        Label("Needs approval every time", systemImage: "exclamationmark.shield")
-                            .font(.footnote).foregroundStyle(.orange)
-                    }
-                }
-            }
-        }
-        .panel()
-    }
-
-    private func fact(_ name: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(name).font(.footnote).foregroundStyle(.secondary)
-            Text(value)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    /// Label and value on one line, or stacked when the text is very large.
-    private func row<V: View>(_ name: String, @ViewBuilder _ value: () -> V) -> some View {
-        let stacked = textSize.isAccessibilitySize
-        let layout =
-            stacked
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout())
-        return layout {
-            Text(name)
-            if !stacked { Spacer() }
-            value().fixedSize()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var allowFor: some View {
-        row("Allow for") {
-            if waiting.request.maxTtl == 0 {
-                Text(windowText(0)).fontWeight(.medium)
-            } else {
-                Picker("Allow for", selection: $ttl) {
-                    ForEach(choices, id: \.self) { Text(windowText($0)).tag($0) }
-                }
-                .labelsHidden()
-                .padding(textSize.isAccessibilitySize ? .leading : .trailing, -12)  // the menu's own inset
-                .accessibilityIdentifier("duration")
-            }
-        }
-        .frame(minHeight: 44)
-    }
-
-    private func timeLeft(at now: Date) -> some View {
-        // Clamped: the number comes from the Mac.
-        let s = Int(min(max(Double(waiting.request.expires) - now.timeIntervalSince1970, 0), 86400))
-        return row("Time left") {
-            Text(s == 0 ? "expired" : String(format: "%d:%02d", s / 60, s % 60))
-                .fontWeight(.medium).monospacedDigit()
-                .foregroundStyle(s == 0 ? .red : s < 60 ? .orange : .primary)
-        }
-        .frame(minHeight: 32)
-        .padding(.bottom, 8)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func act(_ ttl: UInt32?) {
-        busy = true
-        Task {
-            await answer(waiting, ttl)
-            busy = false
-        }
+    private static func reason(_ e: Error) -> String {
+        e is ProtocolError || e is LAError
+            ? e.localizedDescription
+            : String(localized: "The Mac cannot be reached. Is Tailscale on?")
     }
 }

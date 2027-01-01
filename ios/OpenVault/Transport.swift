@@ -7,7 +7,7 @@ enum Transport {
     static func call(_ msg: [String: Any], _ p: Pairing) async throws -> [String: Any] {
         guard let c = p.addr.lastIndex(of: ":"),
             let port = NWEndpoint.Port(String(p.addr[p.addr.index(after: c)...]))
-        else { throw ProtocolError("Bad address.") }
+        else { throw ProtocolError(String(localized: "Bad address.")) }
         let host = p.addr[..<c].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let conn = NWConnection(host: .init(host), port: port, using: .tcp)
         let line = try Wire.seal(msg, p) + "\n"
@@ -34,7 +34,7 @@ enum Transport {
                     } else if let err {
                         finish(.failure(err))
                     } else if end || buf.count > 1 << 20 {
-                        finish(.failure(ProtocolError("The Mac did not answer.")))
+                        finish(.failure(ProtocolError(String(localized: "The Mac did not answer."))))
                     } else {
                         read()
                     }
@@ -52,7 +52,7 @@ enum Transport {
                 }
             }
             queue.asyncAfter(deadline: .now() + 8) {
-                finish(.failure(ProtocolError("The Mac did not answer in time.")))
+                finish(.failure(ProtocolError(String(localized: "The Mac did not answer in time."))))
             }
             conn.start(queue: queue)
         }

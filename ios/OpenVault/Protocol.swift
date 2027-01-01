@@ -42,7 +42,7 @@ struct Pairing: Codable, Equatable {
     static func parse(_ text: String) throws -> Pairing {
         guard let p = try? JSONDecoder().decode(Pairing.self, from: Data(text.utf8)),
             p.v == 1, Data(hex: p.key)?.count == 32, !p.vault.isEmpty, p.addr.contains(":")
-        else { throw ProtocolError("This is not an OpenVault pairing code.") }
+        else { throw ProtocolError(String(localized: "This is not an OpenVault pairing code.")) }
         return p
     }
 
@@ -58,8 +58,18 @@ struct RequestItem: Decodable {
     let name: String
     let confirm: Bool
     let once: Bool
+    /// The owner's description, as the Mac reports it. Only the name is verified.
+    var note: String? = nil
     let enc: String
     let ct: String
+}
+
+/// What the requester wants to run.
+struct ShownCommand: Decodable, Equatable {
+    let argv: [String]
+    let dir: String
+    /// Characters that the Mac left out.
+    let cut: UInt64
 }
 
 struct ApprovalRequest: Decodable, Identifiable {
@@ -72,6 +82,13 @@ struct ApprovalRequest: Decodable, Identifiable {
     let maxTtl: UInt32
     let project: String?
     let process: String
+    // The next four come from openvault after 0.1 build 23; older ones do not say.
+    /// The agent or app that asked, and the app it runs in.
+    var app: String? = nil
+    var host: String? = nil
+    var command: ShownCommand? = nil
+    /// The requester's own words. Nobody checked them.
+    var reason: String? = nil
     let expires: UInt64
 
     static let hardMaxTtl: UInt32 = 8 * 3600
@@ -86,7 +103,7 @@ struct ApprovalRequest: Decodable, Identifiable {
         guard r.v == 1, r.vault == pairing.vault, (1...32).contains(names.count),
             Set(names).count == names.count, names.allSatisfy(validName),
             r.maxTtl <= hardMaxTtl, r.defaultTtl <= r.maxTtl
-        else { throw ProtocolError("The Mac sent an invalid request.") }
+        else { throw ProtocolError(String(localized: "The Mac sent an invalid request.")) }
         return r
     }
 
@@ -112,7 +129,7 @@ enum Wire {
     // MARK: channel (hides names, authenticates denials)
 
     private static func channel(_ p: Pairing, _ d: Direction) throws -> (SymmetricKey, Data) {
-        guard let k = Data(hex: p.key) else { throw ProtocolError("Bad pairing key.") }
+        guard let k = Data(hex: p.key) else { throw ProtocolError(String(localized: "Bad pairing key.")) }
         return (SymmetricKey(data: k), Data("openvault-chan-v1:\(d.rawValue):\(p.vault)".utf8))
     }
 
@@ -124,7 +141,7 @@ enum Wire {
 
     static func open(_ line: String, _ p: Pairing) throws -> [String: Any] {
         let (key, aad) = try channel(p, .toPhone)
-        guard let raw = Data(hex: line) else { throw ProtocolError("Bad answer from the Mac.") }
+        guard let raw = Data(hex: line) else { throw ProtocolError(String(localized: "Bad answer from the Mac.")) }
         let pt = try ChaChaPoly.open(.init(combined: raw), using: key, authenticating: aad)
         return try JSONSerialization.jsonObject(with: pt) as? [String: Any] ?? [:]
     }
@@ -153,12 +170,12 @@ enum Wire {
         _ r: ApprovalRequest, text: String, ttl: UInt32, vault: String, sealKey: SK,
         sign: (Data) throws -> Data
     ) throws -> [String: Any] {
-        guard ttl <= r.maxTtl else { throw ProtocolError("That is longer than allowed.") }
-        guard !r.isExpired else { throw ProtocolError("This request has expired.") }
+        guard ttl <= r.maxTtl else { throw ProtocolError(String(localized: "That is longer than allowed.")) }
+        guard !r.isExpired else { throw ProtocolError(String(localized: "This request has expired.")) }
         var payload = withUnsafeBytes(of: ttl.bigEndian) { Data($0) }
         for i in r.items {
             guard let enc = Data(hex: i.enc), let ct = Data(hex: i.ct) else {
-                throw ProtocolError("The Mac sent an invalid request.")
+                throw ProtocolError(String(localized: "The Mac sent an invalid request."))
             }
             var box = try HPKE.Recipient(
                 privateKey: sealKey, ciphersuite: wrapSuite,
@@ -169,12 +186,12 @@ enum Wire {
                 k.count == 16
             else {
                 throw ProtocolError(
-                    "\(i.name): the request does not match what it claims to be. Nothing was approved."
+                    String(localized: "\(i.name): the request does not match what it claims to be. Nothing was approved.")
                 )
             }
             payload.append(k)
         }
-        guard let eph = Data(hex: r.eph) else { throw ProtocolError("Bad request key.") }
+        guard let eph = Data(hex: r.eph) else { throw ProtocolError(String(localized: "Bad request key.")) }
         let hash = Data(SHA256.hash(data: Data(text.utf8)))
         var out = try HPKE.Sender(
             recipientKey: Curve25519.KeyAgreement.PublicKey(rawRepresentation: eph),

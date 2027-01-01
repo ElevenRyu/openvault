@@ -54,5 +54,9 @@ each Mac, then pair again.
   remembers which notification was tapped.
 * `OpenVault/MacsView.swift`: the paired Macs. `Shared/MacNames.swift`, `Notify/`: the Mac's
   name on a notification.
+* `OpenVault/RequestView.swift`: one request. `HistoryView.swift`, `History.swift`: how
+  earlier ones ended. `Shown.swift` makes text from a Mac safe to read.
+  `Shared/PushOutcome.swift`: how a request ended, from a push.
+* `Shared/ko.lproj`: the Korean texts of the app and the extension. English is in the code.
 * `OpenVault/Style.swift`: the look shared by all screens and the mark. The app icon is
   drawn from the same mark by `harness/icon.swift` (how to run it is in the file).

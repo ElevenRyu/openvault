@@ -24,7 +24,9 @@ must not try to.
    user which secret you need and why, and that a request is coming; the command
    blocks for up to 5 minutes. After approval the same secret works in the same
    project without asking for a while (secrets tagged `confirm` ask every time).
-   Request only the secrets the command needs.
+   Request only the secrets the command needs. Give `--reason "…"` (MCP: `reason`): a few
+   plain words in the user's language. The phone shows them as your unchecked claim next to
+   the whole command, so they must match it. Never put a secret in a command or a reason.
 6. "denied on the phone" is an answer: stop and ask the user, do not retry. After
    "nobody approved it in time", ask before trying again. If it says "a fresh Touch ID
    … is required" or "new or changed since the last Touch ID", the user has to unlock

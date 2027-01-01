@@ -130,8 +130,9 @@ openvault lock                                   # end everything
 
 ## Approve from your iPhone
 
-Away from the Mac, approve with Face ID: the phone shows the secret names, the
-project and the process, and you choose how long (once, 15 minutes … 8 hours) or deny.
+Away from the Mac, approve with Face ID: the phone shows which app wants which secrets for
+which command, and you choose how long (once, 15 minutes … 8 hours) or deny. Its history
+says how earlier requests ended, also those you answered with Touch ID at the Mac.
 These grants stay valid while the Mac's screen is locked, but the Mac must be awake.
 
 1. Install the app from [`ios/`](ios/README.md) with Xcode (no App Store; needs iOS 17,
@@ -145,7 +146,7 @@ phone: `openvault phone notify 'my-notify "openvault"'`. It gets no details. New
 Touch ID at the Mac (`openvault phone sync` does it right away).
 
 No approval goes through a server: the phone talks to the Mac's Tailscale address, and only
-while a request is waiting. Approvals are cryptographically bound to one request, and
+while a request is waiting and for ten minutes after it. Approvals are cryptographically bound to one request, and
 values never leave the Mac. [How and why](docs/THREAT_MODEL.md#approval-from-the-iphone-face-id).
 
 One iPhone can be paired with several Macs: run `openvault phone enroll` on each and add it
@@ -180,6 +181,10 @@ An app from TestFlight or the App Store is on Apple's production service. For th
 second key with environment **Production** and import it with `--production`; the first one
 stays in use for builds from Xcode. Push only works for an app signed by your own team, so
 the App Store build of OpenVault cannot be rung with a key of yours.
+
+If somebody can use Touch ID at the Mac, the phone rings only after eight seconds. When a
+request is answered at the Mac, expires or is cancelled, its notification is replaced quietly
+by one that says so.
 
 `openvault phone push` alone connects and tests again (after pairing another phone, say);
 `openvault phone push --off` deletes the keys from this Mac. While
