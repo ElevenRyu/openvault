@@ -15,6 +15,7 @@ pub mod phone;
 pub mod platform;
 pub mod policy;
 pub mod redact;
+pub mod release;
 pub mod run;
 pub mod session;
 pub mod sign;

@@ -111,7 +111,7 @@ fn builds_the_exact_commit_of_main_and_swaps_both_names() {
     assert_eq!(commits.len(), 1);
     assert!(!commits[0].contains('\u{1b}'), "{commits:?}");
     let built = build(&f.source(), &work, &got).unwrap();
-    install(&built, &exe).unwrap();
+    install(&built, &exe, |_| Ok(())).unwrap();
 
     for n in ["openvault", "ov"] {
         let out = Command::new(exe.with_file_name(n)).output().unwrap();
@@ -174,7 +174,12 @@ fn failed_build_or_wrong_binary_is_never_returned_for_install() {
 fn a_failed_install_leaves_the_old_binaries() {
     let f = Fixture::new();
     let exe = f.installed();
-    assert!(install(&f.dir.path().join("missing"), &exe).is_err());
+    assert!(install(&f.dir.path().join("missing"), &exe, |_| Ok(())).is_err());
+    let new = f.dir.path().join("new");
+    fs::write(&new, "new").unwrap();
+    assert!(install(&new, &exe, |_| anyhow::bail!("no")).is_err());
+    let left = fs::read_dir(exe.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 2, "no temporary files remain");
     assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
     assert_eq!(fs::read_to_string(exe.with_file_name("ov")).unwrap(), "old");
 }

@@ -24,7 +24,7 @@ pub struct Signature {
     pub authority: String,
 }
 
-fn run(program: &str, args: &[&str], path: Option<&Path>) -> Result<(bool, String)> {
+pub(crate) fn run(program: &str, args: &[&str], path: Option<&Path>) -> Result<(bool, String)> {
     let mut c = Command::new(program);
     // The caller's environment has no say: `CODESIGN_ALLOCATE` makes codesign run
     // a program of the caller's choice, and `HOME` decides which keychains count.

@@ -1,5 +1,6 @@
-//! `openvault update`: rebuild from the official repository's `main` and swap the
-//! installed binary.
+//! Replacing the installed binary, and `openvault update --from-source`: rebuild from
+//! the official repository's `main`. (On a Mac, `update` takes the published program
+//! instead: `release.rs`.)
 //!
 //! The source is fetched over HTTPS from one fixed URL, checked out at one exact
 //! commit and built on this machine with the committed `Cargo.lock`. Nothing is
@@ -176,7 +177,7 @@ fn output(mut c: Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn is_commit(s: &str) -> bool {
+pub(crate) fn is_commit(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -313,7 +314,8 @@ pub fn build(source: &Source, work: &Workspace, fetched: &Fetched) -> Result<Pat
 /// Put `built` in place of the running program `exe`, and of its `ov` / `openvault`
 /// sibling. With both there, `ov` becomes a link to `openvault`: one rename then
 /// changes both, so an interrupted install cannot leave two versions behind.
-pub fn install(built: &Path, exe: &Path) -> Result<()> {
+/// `check` sees the very file that will be renamed, before anything is replaced.
+pub fn install(built: &Path, exe: &Path, check: impl Fn(&Path) -> Result<()>) -> Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let dir = exe.parent().context("the program has no directory")?;
     // Replace regular files only: a symlink is somebody's own arrangement.
@@ -328,6 +330,7 @@ pub fn install(built: &Path, exe: &Path) -> Result<()> {
     // Stage everything before the first rename, so a full disk changes nothing.
     let result = (|| -> Result<()> {
         fs::copy(built, &copy).with_context(|| format!("could not write to {}", dir.display()))?;
+        check(&copy).context("the file to install is not the one that was verified")?;
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))?;
         fs::File::open(&copy)?.sync_all()?;
         if link {
