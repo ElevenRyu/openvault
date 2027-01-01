@@ -7,6 +7,7 @@ pub mod apns;
 pub mod audit;
 pub mod cli;
 pub mod discover;
+pub mod history;
 pub mod import;
 pub mod mac;
 pub mod mcp;

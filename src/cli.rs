@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::apns;
 use crate::audit;
 use crate::discover;
+use crate::history;
 use crate::import::{self, Conflict, Format};
 use crate::mac;
 use crate::mcp;
@@ -137,6 +138,9 @@ enum Cmd {
         /// Don't redact output (exec directly). Requires an interactive terminal.
         #[arg(long)]
         no_redact: bool,
+        /// Why, in a few words. Shown on the phone as your claim, next to what openvault knows.
+        #[arg(long)]
+        reason: Option<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -395,8 +399,9 @@ fn dispatch(cmd: Cmd) -> Result<i32> {
             env,
             clean_env,
             no_redact,
+            reason,
             command,
-        } => cmd_run(only, env, clean_env, no_redact, command),
+        } => cmd_run(only, env, clean_env, no_redact, reason, command),
         Cmd::Import {
             file,
             from,
@@ -1060,6 +1065,7 @@ fn cmd_run(
     env: Vec<String>,
     clean_env: bool,
     no_redact: bool,
+    reason: Option<String>,
     command: Vec<String>,
 ) -> Result<i32> {
     if no_redact && !(util::stdin_is_tty() && util::stdout_is_tty()) {
@@ -1071,6 +1077,8 @@ fn cmd_run(
         env,
         cwd: cwd()?,
         inherited: std::env::vars().collect(),
+        command: command.clone(),
+        reason,
     };
     let prepared = run::prepare(&v, &mk, &req, "cli")?;
     drop(mk);
@@ -1250,6 +1258,7 @@ fn cmd_unlock(list: &[String], ttl: Option<String>) -> Result<i32> {
         (out, Some(&cwd))
     };
     // Always a fresh human unlock: never extend a grant from a grant.
+    let asked = util::unix_now();
     let vk = unlock::value_key(&v, false)?;
     session::sync_phone(&v, &mk, &vk.identity);
     if names.is_empty() {
@@ -1264,6 +1273,26 @@ fn cmd_unlock(list: &[String], ttl: Option<String>) -> Result<i32> {
         Some(format!("session {}", session::human(ttl))),
         "cli",
     )?;
+    history::Event {
+        id: util::random_hex(16),
+        result: history::APPROVED.into(),
+        how: history::at_mac(&v.cfg.unlock),
+        ttl: Some(ttl.as_secs()),
+        items: if scope.is_none() {
+            vec![]
+        } else {
+            names.clone()
+        },
+        dir: match scope {
+            Some(d) => Some(policy::find(d)?.map_or(d.to_path_buf(), |p| p.root))
+                .map(|d| d.display().to_string()),
+            None => None,
+        },
+        asked,
+        at: util::unix_now(),
+        ..Default::default()
+    }
+    .record(&v.home, "cli");
     eprintln!(
         "openvault: {} unlocked for {} — `openvault lock` ends it early; secrets tagged `confirm` still need a fresh approval",
         if list.is_empty() {
@@ -1391,6 +1420,7 @@ fn phone_push(v: &Vault, r: &phone::Record) -> Result<()> {
     if !apns::has_key(v)? {
         bail!("there is no APNs key on this Mac; run `openvault phone push KEY.p8 --key-id ID --team-id ID`");
     }
+    session::hang_up(v);
     let listener = std::net::TcpListener::bind(r.addr).with_context(|| {
         format!(
             "cannot listen on {} (is Tailscale on, or a request waiting?)",

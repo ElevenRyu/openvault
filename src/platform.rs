@@ -191,6 +191,19 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// The same where the system tells it, to find out which app asks for a secret.
+pub fn program_path(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return process_path(pid);
+    #[cfg(target_os = "linux")]
+    return fs::read_link(format!("/proc/{pid}/exe")).ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Full path of the executable a process runs (macOS only).
 #[cfg(target_os = "macos")]
 pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {

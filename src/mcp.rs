@@ -104,7 +104,8 @@ fn tools() -> Value {
                 "env":{"type":"array","items":{"type":"string"},"description":"Env var names to inject, e.g. [\"GITHUB_TOKEN\"]"},
                 "refs":{"type":"array","items":{"type":"string"},"description":"Secret refs, optionally VAR=ref, e.g. [\"secret://github/token\"]"},
                 "cwd":{"type":"string","description":"Working directory (absolute); its .openvault.toml policy applies"},
-                "timeout_secs":{"type":"integer","minimum":1,"maximum":3600}
+                "timeout_secs":{"type":"integer","minimum":1,"maximum":3600},
+                "reason":{"type":"string","description":"Why, in one short plain sentence in the user's language, e.g. 'Deploys the website'. The user's phone shows it as your unchecked claim. Never put a secret in it."}
             },"required":["command"]}
         }
     ])
@@ -235,6 +236,8 @@ fn call(st: &mut State, name: &str, args: &Value) -> Result<Value> {
                 env: str_list(args.get("env")),
                 cwd: cwd.clone(),
                 inherited: vec![],
+                command: argv.clone(),
+                reason: args.get("reason").and_then(Value::as_str).map(String::from),
             };
             let (v, mk) = st.ensure()?;
             let prepared = run::prepare(v, mk, &req, "mcp")?;

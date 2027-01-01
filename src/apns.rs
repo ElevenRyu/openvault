@@ -338,6 +338,23 @@ pub fn wake(v: &Vault, phone: &str, tag: &str, id: &str, until: u64) -> Result<(
     send(v, key, a, &p, until)
 }
 
+/// Replace the notification of request `id`, which was answered elsewhere or is over.
+/// Quiet: no sound, and the screen stays dark.
+pub fn settle(v: &Vault, phone: &str, tag: &str, id: &str, outcome: &str) -> Result<()> {
+    let Some(a) = address(v, phone) else {
+        return Ok(());
+    };
+    let Some(key) = key_for(v, &a.env)? else {
+        return Ok(());
+    };
+    let p = json!({"aps": {"alert": {"title": "OpenVault",
+        "body": "Nothing to do: this request is no longer waiting."},
+        "interruption-level": "passive", "mutable-content": 1},
+        "mac": tag, "id": id, "outcome": outcome});
+    // Long enough to reach a phone that was off for a while.
+    send(v, key, a, &p, util::unix_now() + 3600)
+}
+
 /// A notification that says it is only a test.
 pub fn test(v: &Vault, phone: &str, tag: &str) -> Result<()> {
     let a = address(v, phone).context("the phone is not connected")?;
@@ -351,7 +368,7 @@ pub fn test(v: &Vault, phone: &str, tag: &str) -> Result<()> {
     send(v, key, a, &p, util::unix_now() + 300)
 }
 
-/// All that Apple ever sees: a fixed text and which pairing rang. `mutable-content`
+/// All that Apple sees of a request: a fixed text and which pairing rang. `mutable-content`
 /// lets the app's extension add the Mac's name on the phone.
 fn payload(body: &str, tag: &str) -> Value {
     json!({"aps": {"alert": {"title": "OpenVault", "body": body}, "sound": "default",
@@ -399,7 +416,8 @@ fn post(a: &Address, token: &str, payload: &Value, until: u64) -> Result<(u16, S
         .to_string()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    // One collapse id: a newer request replaces the notification of an older one.
+    // The notification of a request is replaced by what became of it, and by nothing else.
+    let collapse = payload["id"].as_str().unwrap_or("openvault");
     let config = Zeroizing::new(format!(
         r#"url = "{base}/3/device/{device}"
 {http2}
@@ -408,7 +426,7 @@ header = "apns-topic: {topic}"
 header = "apns-push-type: alert"
 header = "apns-priority: 10"
 header = "apns-expiration: {until}"
-header = "apns-collapse-id: openvault"
+header = "apns-collapse-id: {collapse}"
 header = "content-type: application/json"
 data-raw = "{body}"
 connect-timeout = 10

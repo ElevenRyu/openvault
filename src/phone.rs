@@ -23,7 +23,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -51,6 +51,9 @@ pub const DEFAULT_PORT: u16 = 47600;
 pub const MAX_TTL: Duration = Duration::from_secs(8 * 3600);
 /// Most items one phone request may list, so the owner can actually read them.
 pub const MAX_ITEMS: usize = 32;
+
+/// Bytes of a command that go to the phone.
+pub const MAX_COMMAND: usize = 8 * 1024;
 
 const MAX_LINE: u64 = 256 * 1024;
 const MAX_CONNECTIONS: usize = 8;
@@ -305,8 +308,48 @@ pub struct Item {
     /// Approved for a single use whatever window is chosen (also covers a
     /// project's `confirm_tags`; enforced by the agent).
     pub once: bool,
+    /// The owner's description of the secret. Unlike the name, only the Mac's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub enc: String,
     pub ct: String,
+}
+
+/// The command that gets the secrets, as the requesting openvault process says it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CommandLine {
+    pub argv: Vec<String>,
+    /// Its working directory.
+    pub dir: String,
+    /// Characters at the end that did not fit. The phone must say so.
+    #[serde(default)]
+    pub cut: u64,
+}
+
+impl CommandLine {
+    pub fn new(argv: &[String], dir: &Path, cut: u64) -> Self {
+        let (mut left, mut cut, mut out) = (MAX_COMMAND, cut, vec![]);
+        for a in argv {
+            let mut end = a.len().min(left);
+            while !a.is_char_boundary(end) {
+                end -= 1;
+            }
+            // Also limits the number of (empty) arguments.
+            left -= end.max(left.min(1));
+            let missing = a[end..].chars().count() as u64;
+            cut = cut.saturating_add(missing);
+            if end > 0 || (a.is_empty() && left > 0) {
+                out.push(a[..end].to_string());
+            } else if missing == 0 {
+                cut = cut.saturating_add(1);
+            }
+        }
+        CommandLine {
+            argv: out,
+            dir: dir.display().to_string(),
+            cut,
+        }
+    }
 }
 
 /// What the phone shows and signs. Sent as an exact string, whose hash binds
@@ -325,6 +368,17 @@ pub struct Request {
     /// Reported by the Mac; the phone labels them as such.
     pub project: Option<String>,
     pub process: String,
+    /// The agent or app that asked, as far as the Mac can tell from the processes, and
+    /// the app that runs in. Version 1.0 of the phone app ignores these four.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandLine>,
+    /// Why, in the requester's own words. Nobody checked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub created: u64,
     pub expires: u64,
 }
@@ -566,6 +620,25 @@ pub fn computer_name() -> &'static str {
 /// Apple learning a name. The app computes the same from the pairing key.
 pub fn push_tag(pair_key: &str) -> String {
     util::sha256_hex(format!("openvault-push-tag-v1\n{pair_key}").as_bytes())[..16].to_string()
+}
+
+/// How a request ended, for the push that replaces its notification. Sealed with a key
+/// that only this pairing knows and always equally long: Apple learns nothing from it.
+pub fn seal_outcome(pair_key: &str, e: &crate::history::Event) -> Result<String> {
+    let key = Sha256::digest(format!("openvault-push-seal-v1\n{pair_key}"));
+    let text = json!({"result": e.result, "how": e.how, "ttl": e.ttl, "at": e.at}).to_string();
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow!("OS RNG failed: {e}"))?;
+    let ct = ChaCha20Poly1305::new(&key)
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: format!("{text:<160}").as_bytes(),
+                aad: format!("openvault-push-outcome-v1:{}", e.id).as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow!("seal failed"))?;
+    Ok(util::base64(&[&nonce[..], &ct].concat(), false, true))
 }
 
 pub fn render_qr(text: &str) -> Result<String> {
